@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "Stream Bollywood, Hollywood, South Hindi Dubbed movies & web series in 4K/1080p/720p from HDHub4u"

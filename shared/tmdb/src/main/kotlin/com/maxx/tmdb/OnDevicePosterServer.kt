@@ -13,6 +13,7 @@ import java.net.URLDecoder
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
@@ -28,7 +29,7 @@ object OnDevicePosterServer {
     private const val IMAGE_BASE = "https://image.tmdb.org/t/p"
     private const val CACHE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
 
-    private val workerPool = Executors.newFixedThreadPool(6) { r ->
+    private val workerPool = Executors.newFixedThreadPool(10) { r ->
         Thread(r, "maxx-poster-worker").apply { isDaemon = true }
     }
     private val inFlight = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
@@ -100,8 +101,18 @@ object OnDevicePosterServer {
             port = ss.localPort
             thread(name = "maxx-poster-accept", isDaemon = true) {
                 while (!ss.isClosed) {
-                    val client = runCatching { ss.accept() }.getOrNull() ?: break
-                    workerPool.execute { handleClient(client) }
+                    try {
+                        val client = ss.accept()
+                        workerPool.execute {
+                            try {
+                                handleClient(client)
+                            } catch (_: Throwable) {
+                                runCatching { client.close() }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        if (ss.isClosed) break
+                    }
                 }
             }
             port
@@ -109,39 +120,47 @@ object OnDevicePosterServer {
     }
 
     private fun handleClient(socket: Socket) {
-        socket.use { sock ->
-            sock.soTimeout = 10_000
-            val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
-            val reqLine = reader.readLine() ?: return
-            while (true) {
-                val h = reader.readLine() ?: break
-                if (h.isBlank()) break
-            }
-            val rawTarget = reqLine.split(" ").getOrNull(1) ?: return
-            if (!rawTarget.startsWith("/poster")) {
-                writeResponse(sock, "404 Not Found", "text/plain", ByteArray(0))
-                return
-            }
+        try {
+            socket.use { sock ->
+                sock.soTimeout = 10_000
+                val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                val reqLine = reader.readLine() ?: return
+                while (true) {
+                    val h = reader.readLine() ?: break
+                    if (h.isBlank()) break
+                }
+                val parts = reqLine.split(" ")
+                val method = parts.getOrNull(0)?.uppercase().orEmpty()
+                val rawTarget = parts.getOrNull(1) ?: return
+                val isHead = method == "HEAD"
 
-            val query = rawTarget.substringAfter('?', "")
-            val params = parseQuery(query)
-            val fallback = params["img"]?.takeIf { it.startsWith("http") }
+                if (!rawTarget.startsWith("/poster")) {
+                    writeResponse(sock, "404 Not Found", "text/plain", ByteArray(0), isHead)
+                    return
+                }
 
-            val bytes = resolveOrRenderBytes(query, params)
-            if (bytes != null && bytes.isNotEmpty()) {
-                val contentType = detectImageMime(bytes)
-                writeResponse(sock, "200 OK", contentType, bytes)
-            } else if (!fallback.isNullOrBlank()) {
-                writeRedirect(sock, fallback)
-            } else {
-                writeResponse(sock, "404 Not Found", "text/plain", ByteArray(0))
+                val query = rawTarget.substringAfter('?', "")
+                val params = parseQuery(query)
+                val fallback = params["img"]?.takeIf { it.startsWith("http") }
+
+                val bytes = resolveOrRenderBytes(query, params)
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val contentType = detectImageMime(bytes)
+                    writeResponse(sock, "200 OK", contentType, bytes, isHead)
+                } else if (!fallback.isNullOrBlank()) {
+                    writeRedirect(sock, fallback)
+                } else {
+                    writeResponse(sock, "404 Not Found", "text/plain", ByteArray(0), isHead)
+                }
             }
+        } catch (_: Throwable) {
+            // Client (e.g. Coil) cancelled/closed socket mid-scroll (Broken pipe / ECONNRESET) — safe to ignore.
         }
     }
 
     private fun resolveOrRenderBytes(canonKey: String, params: Map<String, String>): ByteArray? {
         val keyHash = SharedTmdbClient.sha1Hex(canonKey)
-        val cacheFile = posterCacheDir?.let { File(it, "v1_$keyHash.webp") }
+        val cacheFile = posterCacheDir?.let { File(it, "v2_$keyHash.webp") }
         if (cacheFile != null && cacheFile.exists()) {
             val age = System.currentTimeMillis() - cacheFile.lastModified()
             if (age in 0 until CACHE_TTL_MS && cacheFile.length() > 100L) {
@@ -151,20 +170,20 @@ object OnDevicePosterServer {
 
         val existingFuture = inFlight[keyHash]
         if (existingFuture != null) {
-            return runCatching { existingFuture.get() }.getOrNull()
+            return runCatching { existingFuture.get(12, TimeUnit.SECONDS) }.getOrNull()
         }
 
         val createdFuture = CompletableFuture<ByteArray?>()
         val prev = inFlight.putIfAbsent(keyHash, createdFuture)
         if (prev != null) {
-            return runCatching { prev.get() }.getOrNull()
+            return runCatching { prev.get(12, TimeUnit.SECONDS) }.getOrNull()
         }
 
         return try {
             val result = renderPosterBytes(params)
             if (result != null && result.isNotEmpty() && cacheFile != null) {
                 runCatching {
-                    val tmp = File(cacheFile.parentFile, "v1_$keyHash.tmp")
+                    val tmp = File(cacheFile.parentFile, "v2_$keyHash.tmp")
                     tmp.writeBytes(result)
                     tmp.renameTo(cacheFile)
                 }
@@ -222,18 +241,16 @@ object OnDevicePosterServer {
                     val genreLine = detail?.genres?.firstOrNull()?.name ?: quick?.genreName ?: params["genre"]
                     val rating = detail?.voteAverage ?: quick?.voteAverage ?: params["rating"]?.toDoubleOrNull()
                     val voteCount = detail?.voteCount ?: quick?.voteCount ?: if (rating != null && rating > 0) 10 else 0
-                    val origLang = detail?.originalLanguage ?: quick?.originalLanguage
-                    val dispLang = when (displayLangOpt.lowercase()) {
+                    val langInput = when (displayLangOpt.lowercase()) {
                         "0", "off", "false", "no", "none", "hide" -> null
-                        "auto" -> SharedTmdbClient.toDisplayLanguage(origLang)
-                        else -> SharedTmdbClient.toDisplayLanguage(displayLangOpt)
+                        "auto", "" -> detail?.originalLanguage ?: quick?.originalLanguage
+                        else -> displayLangOpt
                     }
+                    val formattedLangBadge = SharedTmdbClient.formatLanguageBadge(langInput).ifBlank { null }
                     val topBadge = when (topOpt.lowercase()) {
                         "0", "off", "false", "no", "none", "hide" -> null
-                        "auto" -> {
-                            val rank = if (detail != null || quick != null) {
-                                SharedTmdbClient.getTrendingRankBlocking(tmdbId, isTv)
-                            } else 0
+                        "auto", "" -> formattedLangBadge ?: if (detail != null || quick != null) {
+                            val rank = SharedTmdbClient.getTrendingRankBlocking(tmdbId, isTv)
                             PosterRenderer.autoTopBadge(
                                 isTv = isTv,
                                 releaseDate = detail?.resolvedDate() ?: quick?.releaseDate,
@@ -241,8 +258,8 @@ object OnDevicePosterServer {
                                 status = detail?.status ?: quick?.status,
                                 showType = detail?.showType ?: quick?.showType,
                                 trendingRank = rank
-                            )
-                        }
+                            ).ifBlank { null }
+                        } else null
                         else -> topOpt
                     }
                     val titleText = detail?.resolvedTitle()?.ifBlank { null }
@@ -257,7 +274,7 @@ object OnDevicePosterServer {
                         genreLine = genreLine,
                         rating = rating,
                         voteCount = voteCount,
-                        displayLanguage = dispLang,
+                        displayLanguage = null,
                         topBadge = topBadge,
                         targetW = width
                     )?.let { return it }
@@ -266,21 +283,19 @@ object OnDevicePosterServer {
         }
 
         val customTop = topOpt.takeIf { it.lowercase() !in setOf("auto", "0", "off", "false", "no", "none", "hide", "") }
+        val formattedFallbackLang = SharedTmdbClient.formatLanguageBadge(displayLangOpt).ifBlank { null }
+        val resolvedFallbackTop = customTop ?: formattedFallbackLang
 
-        // Fallback: legacy scraped poster + crisp language badge
+        // Fallback: legacy scraped poster + formatted language at Top Badge only
         if (scrapedImg != null) {
             val rawBytes = fetchBytes(scrapedImg) ?: return null
-            val dispLang = when (displayLangOpt.lowercase()) {
-                "0", "off", "false", "no", "none", "hide", "auto", "" -> null
-                else -> SharedTmdbClient.toDisplayLanguage(displayLangOpt)
-            }
-            return PosterRenderer.renderLegacyPoster(rawBytes, dispLang, customTop, width) ?: rawBytes
+            return PosterRenderer.renderLegacyPoster(rawBytes, langBadge = null, topBadge = resolvedFallbackTop, targetW = width) ?: rawBytes
         }
 
         // Last-resort card render when a release title did not match TMDB and has no scraped thumbnail
         val fallbackTitle = params["q"]?.trim()?.takeIf { it.isNotBlank() }
         if (fallbackTitle != null) {
-            return PosterRenderer.renderFallbackTextPoster(fallbackTitle, displayLangOpt, customTop, width)
+            return PosterRenderer.renderFallbackTextPoster(fallbackTitle, langBadge = null, topBadge = resolvedFallbackTop, targetW = width)
         }
 
         return null
@@ -323,29 +338,33 @@ object OnDevicePosterServer {
         return out
     }
 
-    private fun writeResponse(sock: Socket, status: String, contentType: String, body: ByteArray) {
-        val hdr = buildString {
-            append("HTTP/1.1 ").append(status).append("\r\n")
-            append("Content-Type: ").append(contentType).append("\r\n")
-            append("Content-Length: ").append(body.size).append("\r\n")
-            append("Cache-Control: public, max-age=604800\r\n")
-            append("Connection: close\r\n\r\n")
-        }.toByteArray(Charsets.US_ASCII)
-        val os = sock.getOutputStream()
-        os.write(hdr)
-        if (body.isNotEmpty()) os.write(body)
-        os.flush()
+    private fun writeResponse(sock: Socket, status: String, contentType: String, body: ByteArray, isHead: Boolean = false) {
+        runCatching {
+            val hdr = buildString {
+                append("HTTP/1.1 ").append(status).append("\r\n")
+                append("Content-Type: ").append(contentType).append("\r\n")
+                append("Content-Length: ").append(body.size).append("\r\n")
+                append("Cache-Control: public, max-age=604800\r\n")
+                append("Connection: close\r\n\r\n")
+            }.toByteArray(Charsets.US_ASCII)
+            val os = sock.getOutputStream()
+            os.write(hdr)
+            if (!isHead && body.isNotEmpty()) os.write(body)
+            os.flush()
+        }
     }
 
     private fun writeRedirect(sock: Socket, location: String) {
-        val hdr = buildString {
-            append("HTTP/1.1 302 Found\r\n")
-            append("Location: ").append(location).append("\r\n")
-            append("Content-Length: 0\r\n")
-            append("Connection: close\r\n\r\n")
-        }.toByteArray(Charsets.US_ASCII)
-        val os = sock.getOutputStream()
-        os.write(hdr)
-        os.flush()
+        runCatching {
+            val hdr = buildString {
+                append("HTTP/1.1 302 Found\r\n")
+                append("Location: ").append(location).append("\r\n")
+                append("Content-Length: 0\r\n")
+                append("Connection: close\r\n\r\n")
+            }.toByteArray(Charsets.US_ASCII)
+            val os = sock.getOutputStream()
+            os.write(hdr)
+            os.flush()
+        }
     }
 }

@@ -105,6 +105,88 @@ object SharedTmdbClient {
         return trimmed.replaceFirstChar { it.uppercase() }
     }
 
+    private val SHORT_LANG_CODES = mapOf(
+        "ta" to "TAM", "te" to "TEL", "hi" to "HIN", "ml" to "MAL", "kn" to "KAN",
+        "en" to "ENG", "bn" to "BEN", "mr" to "MAR", "pa" to "PAN", "gu" to "GUJ",
+        "ur" to "URD", "ja" to "JPN", "ko" to "KOR", "zh" to "ZHO", "cn" to "YUE",
+        "es" to "SPA", "fr" to "FRA", "de" to "DEU", "it" to "ITA", "pt" to "POR",
+        "ru" to "RUS", "ar" to "ARA", "th" to "THA", "tr" to "TUR", "id" to "IND",
+        "vi" to "VIE"
+    )
+
+    private val RELEASE_LANG_RULES = listOf(
+        Regex("""(?i)\b(tamil|tam)\b""") to "Tamil",
+        Regex("""(?i)\b(telugu|tel)\b""") to "Telugu",
+        Regex("""(?i)\b(hindi|hin)\b""") to "Hindi",
+        Regex("""(?i)\b(malayalam|mal)\b""") to "Malayalam",
+        Regex("""(?i)\b(kannada|kan)\b""") to "Kannada",
+        Regex("""(?i)\b(english|eng)\b""") to "English",
+        Regex("""(?i)\b(bengali|ben)\b""") to "Bengali",
+        Regex("""(?i)\b(marathi|mar)\b""") to "Marathi",
+        Regex("""(?i)\b(punjabi|pan)\b""") to "Punjabi",
+        Regex("""(?i)\b(korean|kor)\b""") to "Korean",
+        Regex("""(?i)\b(japanese|jap|jpn)\b""") to "Japanese"
+    )
+
+    /** Extract declared audio languages from a release title, or `"auto"` for TMDB native language. */
+    fun detectReleaseLanguages(rawTitle: String?): String {
+        if (rawTitle.isNullOrBlank()) return "auto"
+        val found = LinkedHashSet<String>()
+        for ((rx, label) in RELEASE_LANG_RULES) {
+            if (rx.containsMatchIn(rawTitle)) found.add(label)
+        }
+        return if (found.isEmpty()) "auto" else found.joinToString(" + ")
+    }
+
+    /**
+     * Format language(s) for the poster Top Badge:
+     * - 1 language  -> full name (`English`, `Tamil`, `Hindi`)
+     * - 2+ languages -> 3-letter uppercase codes joined with ` + ` (`TAM + ENG`, `HIN + TAM + TEL`)
+     */
+    fun formatLanguageBadge(rawOrIso: String?): String {
+        if (rawOrIso.isNullOrBlank()) return ""
+        val trimmed = rawOrIso.trim()
+        if (trimmed.equals("xx", true) || trimmed.equals("auto", true) ||
+            trimmed.lowercase(Locale.US) in setOf("0", "off", "false", "no", "none", "hide")
+        ) return ""
+
+        val tokens = trimmed.split(Regex("""\s*(?:\+|,|/|&|\|)\s*"""))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+
+        val entries = LinkedHashMap<String, String>()
+        for (tok in tokens) {
+            val lower = tok.lowercase(Locale.US)
+            if (lower == "multi audio" || lower == "dual audio" || lower == "multi") continue
+            val iso = when {
+                lower == "cn" -> "cn"
+                lower.length == 2 && lower.all { it in 'a'..'z' } -> lower
+                else -> LANG_MAP[lower]
+            }
+            val fullName = if (iso != null) {
+                toDisplayLanguage(iso).also { if (it.isBlank()) null }.takeIf { it.isNotBlank() }
+                    ?: ""
+            } else {
+                tok.replaceFirstChar { it.uppercase() }
+            }
+            if (fullName.isBlank()) continue
+            val shortCode = if (iso != null) {
+                SHORT_LANG_CODES[iso] ?: runCatching {
+                    Locale(iso).isO3Language.uppercase(Locale.US).takeIf { it.isNotBlank() }
+                }.getOrNull() ?: fullName.take(3).uppercase(Locale.US)
+            } else {
+                fullName.take(3).uppercase(Locale.US)
+            }
+            entries.putIfAbsent(fullName, shortCode)
+        }
+
+        return when (entries.size) {
+            0 -> if (trimmed.contains("multi", true)) "Multi Audio" else ""
+            1 -> entries.keys.first()
+            else -> entries.values.joinToString(" + ")
+        }
+    }
+
     fun cleanTitle(raw: String): String {
         return raw
             .replace(Regex("""^\[[^\]]+\]\s*"""), "")

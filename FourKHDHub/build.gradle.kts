@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "Stream 4K UHD, HDR, DV, 1080p HEVC & AV1 movies and TV shows from 4KHDHub"

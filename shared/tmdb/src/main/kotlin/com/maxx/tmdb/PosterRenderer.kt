@@ -388,32 +388,25 @@ object PosterRenderer {
             val baseColor = if (light) pal.fadeLight else pal.fade
             drawSmoothFade(canvas, w.toFloat(), fadeY, h.toFloat(), baseColor)
 
-            // 3. Layout geometry matching workers.txt (`bottom` pos)
+            // 3. Layout geometry (language now always sits in Top Badge, bottom keeps Genre • Rating only)
             val tSize = (w * 0.056f).roundToInt().toFloat()
-            val lSize = max(10f, (tSize * 0.74f))
-            val gapPx = tSize * 0.95f
+            val gapPx = tSize * 0.90f
 
-            val langText = displayLanguage?.trim()?.takeIf { it.isNotBlank() }?.uppercase(Locale.US).orEmpty()
             val bottomLine = buildString {
                 if (!genreLine.isNullOrBlank()) append(genreLine)
                 if (rating != null && rating > 0.0 && voteCount > 0) {
                     if (isNotEmpty()) append(" • ")
                     append("★ ").append(String.format(Locale.US, "%.1f", rating))
                 }
-            }.let { raw -> if (showPosterTitle) raw else raw }
+            }
 
             val anchorA = h * 0.95f
-            val langBase = anchorA
-            val langCapTop = langBase - lSize * 0.72f
-            var textBase = anchorA - h * 0.024f
-            if (langText.isNotEmpty()) {
-                textBase = min(textBase, langCapTop - lSize * 1.15f)
-            }
-            val textTop = textBase - tSize * 0.75f
-            var logoBottom = when {
-                bottomLine.isNotEmpty() -> textTop - gapPx
-                langText.isNotEmpty() -> langCapTop - gapPx
-                else -> anchorA - h * 0.045f
+            val textBase = anchorA
+            val textTop = textBase - tSize * 0.78f
+            var logoBottom = if (bottomLine.isNotEmpty()) {
+                textTop - gapPx
+            } else {
+                anchorA - h * 0.04f
             }
             if (bottomLine.isNotEmpty()) {
                 logoBottom = min(logoBottom, textTop - tSize * 0.3f)
@@ -434,7 +427,7 @@ object PosterRenderer {
                 drawWrappedTitle(canvas, title, w / 2f, logoBottom, boxW, w * 0.095f, if (light) pal.ink else Color.WHITE, light)
             }
 
-            // 5. Bottom Genre + Rating Line & Language Caption
+            // 5. Bottom Genre + Rating Line only
             val textFill = if (light) pal.ink else pal.textColor
             if (bottomLine.isNotEmpty()) {
                 drawCenteredText(
@@ -444,30 +437,18 @@ object PosterRenderer {
                     y = textBase,
                     baseSize = tSize,
                     maxW = w * 0.92f,
-                    color = withAlpha(textFill, if (langText.isNotEmpty()) 248 else 230),
-                    bold = langText.isNotEmpty(),
+                    color = withAlpha(textFill, 240),
+                    bold = false,
                     letterSpacing = 0.02f,
                     lightTheme = light
                 )
             }
-            if (langText.isNotEmpty()) {
-                drawCenteredText(
-                    canvas = canvas,
-                    text = langText,
-                    cx = w / 2f,
-                    y = langBase,
-                    baseSize = lSize,
-                    maxW = w * 0.72f,
-                    color = withAlpha(textFill, if (light) 180 else 165),
-                    bold = false,
-                    letterSpacing = 0.20f,
-                    lightTheme = light
-                )
-            }
 
-            // 6. Top Pill Badge
-            if (!topBadge.isNullOrBlank()) {
-                drawTopBadge(canvas, w.toFloat(), topBadge, pal)
+            // 6. Top Pill Badge (always preferred for Language / Audio label)
+            val resolvedTop = topBadge?.trim()?.takeIf { it.isNotBlank() }
+                ?: displayLanguage?.trim()?.takeIf { it.isNotBlank() }
+            if (!resolvedTop.isNullOrBlank()) {
+                drawTopBadge(canvas, w.toFloat(), resolvedTop, pal)
             }
 
             val baos = ByteArrayOutputStream()
@@ -497,39 +478,10 @@ object PosterRenderer {
             val pal = analyzePoster(posterBmp)
             drawPosterSlice(canvas, posterBmp, w, h, 1.0f)
 
-            val pillText = langBadge?.trim()?.takeIf { it.isNotBlank() }
-            if (pillText != null) {
-                val badgeH = (h * 0.06f).roundToInt().toFloat()
-                val textSize = badgeH * 0.56f
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    this.textSize = textSize
-                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                    color = Color.WHITE
-                }
-                val leftPad = textSize * 0.55f
-                val rightPad = textSize * 0.75f
-                val textW = paint.measureText(pillText)
-                val badgeW = min(w.toFloat(), textW + leftPad + rightPad)
-                val badgeY = h - badgeH
-                val radius = badgeH * 0.30f
-
-                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = withAlpha(pal.fade, 238)
-                }
-                val path = android.graphics.Path().apply {
-                    moveTo(0f, badgeY)
-                    lineTo(badgeW - radius, badgeY)
-                    quadTo(badgeW, badgeY, badgeW, badgeY + radius)
-                    lineTo(badgeW, h.toFloat())
-                    lineTo(0f, h.toFloat())
-                    close()
-                }
-                canvas.drawPath(path, bgPaint)
-                canvas.drawText(pillText, leftPad, badgeY + badgeH * 0.70f, paint)
-            }
-
-            if (!topBadge.isNullOrBlank()) {
-                drawTopBadge(canvas, w.toFloat(), topBadge, pal)
+            val resolvedTop = topBadge?.trim()?.takeIf { it.isNotBlank() }
+                ?: langBadge?.trim()?.takeIf { it.isNotBlank() }
+            if (!resolvedTop.isNullOrBlank()) {
+                drawTopBadge(canvas, w.toFloat(), resolvedTop, pal)
             }
 
             val baos = ByteArrayOutputStream()
@@ -580,31 +532,17 @@ object PosterRenderer {
             canvas = canvas,
             title = cleanTitle,
             cx = w * 0.5f,
-            bottomY = h * 0.62f,
+            bottomY = h * 0.65f,
             maxW = w * 0.80f,
             titleSize = titleSize,
             color = Color.WHITE,
             lightTheme = false
         )
 
-        val langText = langBadge?.trim()?.takeIf { it.isNotBlank() && it.lowercase() !in OFF_VALUES + "auto" }
-        if (langText != null) {
-            drawCenteredText(
-                canvas = canvas,
-                text = langText.uppercase(Locale.US),
-                cx = w * 0.5f,
-                y = h * 0.84f,
-                baseSize = w * 0.045f,
-                maxW = w * 0.80f,
-                color = Color.parseColor("#b9c4df"),
-                bold = true,
-                letterSpacing = 0.08f,
-                lightTheme = false
-            )
-        }
-
-        if (!topBadge.isNullOrBlank()) {
-            drawTopBadge(canvas, w.toFloat(), topBadge, DEFAULT_PALETTE)
+        val resolvedTop = topBadge?.trim()?.takeIf { it.isNotBlank() }
+            ?: langBadge?.trim()?.takeIf { it.isNotBlank() && it.lowercase() !in OFF_VALUES + "auto" }
+        if (!resolvedTop.isNullOrBlank()) {
+            drawTopBadge(canvas, w.toFloat(), resolvedTop, DEFAULT_PALETTE)
         }
 
         val baos = ByteArrayOutputStream()

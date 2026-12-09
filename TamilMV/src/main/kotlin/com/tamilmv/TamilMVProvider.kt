@@ -282,21 +282,7 @@ class TamilMVProvider : MainAPI() {
 
     private fun formatLanguageList(langs: List<String>): String {
         if (langs.isEmpty()) return "Tamil"
-        if (langs.size == 1) return langs[0]
-
-        val fullJoined = langs.joinToString(" + ")
-        if (fullJoined.length <= 25) return fullJoined
-
-        val shortMap = mapOf(
-            "Tamil" to "Tam",
-            "Telugu" to "Tel",
-            "Hindi" to "Hin",
-            "Malayalam" to "Mal",
-            "Kannada" to "Kan",
-            "English" to "Eng"
-        )
-        val shortJoined = langs.map { shortMap[it] ?: it }.joinToString(" + ")
-        return if (shortJoined.length <= 35) shortJoined else "Multi Audio"
+        return langs.distinct().joinToString(" + ")
     }
 
     private fun getPrimaryIsoLang(languages: String): String {

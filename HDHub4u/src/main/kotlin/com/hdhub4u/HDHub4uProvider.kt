@@ -104,7 +104,7 @@ class HDHub4uProvider : MainAPI() {
                         year = year,
                         isTv = isTv,
                         logoLang = "en",
-                        displayLang = "auto",
+                        displayLang = SharedTmdbClient.detectReleaseLanguages(title),
                         scrapedPosterUrl = rawThumb
                     )
                     newMovieSearchResponse(cleanTitle, fullUrl, type) {
@@ -172,7 +172,7 @@ class HDHub4uProvider : MainAPI() {
                 year = tmdb?.resolvedYear() ?: year,
                 imdbId = imdbId,
                 logoLang = "en",
-                displayLang = "auto",
+                displayLang = SharedTmdbClient.detectReleaseLanguages(rawTitle),
                 fallbackPosterUrl = tmdb?.directPosterUrl("w500") ?: posterUrl,
                 posterPath = tmdb?.posterPath,
                 genre = tmdb?.genres?.firstOrNull()?.name,
@@ -343,7 +343,7 @@ class HDHub4uProvider : MainAPI() {
                 year = cardYear,
                 isTv = isTv,
                 logoLang = "en",
-                displayLang = "auto",
+                displayLang = SharedTmdbClient.detectReleaseLanguages(rawTitle),
                 scrapedPosterUrl = rawPoster
             )
             newMovieSearchResponse(clean, fullUrl, type) {

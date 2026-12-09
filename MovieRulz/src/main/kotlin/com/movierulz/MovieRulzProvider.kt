@@ -314,21 +314,8 @@ class MovieRulzProvider : MainAPI() {
         }
     }
 
-    private fun detectDisplayLanguage(rawTitle: String): String {
-        val lower = rawTitle.lowercase()
-        val found = buildList {
-            if ("telugu" in lower) add("Telugu")
-            if ("tamil" in lower) add("Tamil")
-            if ("hindi" in lower || "bollywood" in lower) add("Hindi")
-            if ("malayalam" in lower) add("Malayalam")
-            if ("kannada" in lower) add("Kannada")
-        }
-        return when {
-            found.isEmpty() -> "auto"
-            found.size == 1 -> found[0]
-            else -> found.take(2).joinToString(" + ")
-        }
-    }
+    private fun detectDisplayLanguage(rawTitle: String): String =
+        SharedTmdbClient.detectReleaseLanguages(rawTitle)
 
     private fun buildPagedUrl(base: String, path: String, page: Int): String {
         if (page <= 1) return "$base$path"

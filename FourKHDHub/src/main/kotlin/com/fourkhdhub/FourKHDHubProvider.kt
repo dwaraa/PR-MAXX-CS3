@@ -116,7 +116,7 @@ class FourKHDHubProvider : MainAPI() {
                 year = tmdb?.resolvedYear() ?: year,
                 imdbId = imdbId,
                 logoLang = "en",
-                displayLang = "auto",
+                displayLang = SharedTmdbClient.detectReleaseLanguages(rawTitle),
                 fallbackPosterUrl = tmdb?.directPosterUrl("w500") ?: posterUrl,
                 posterPath = tmdb?.posterPath,
                 genre = tmdb?.genres?.firstOrNull()?.name,
@@ -330,7 +330,7 @@ class FourKHDHubProvider : MainAPI() {
                 year = cardYear,
                 isTv = isTv,
                 logoLang = "en",
-                displayLang = "auto",
+                displayLang = SharedTmdbClient.detectReleaseLanguages(rawTitle),
                 scrapedPosterUrl = rawPoster
             )
             newMovieSearchResponse(rawTitle, fullUrl, type) {
