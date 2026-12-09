@@ -4,6 +4,6 @@
   "description": "Cloudstream 3 Provider repository featuring SpecialityStream (TMDB, VidLink, VidSrc), Einthusan (4K UHD & HD), 1TamilMV (Torrents & Magnets), TamilDhool, TamilUltra, and ZDK Serials",
   "manifestVersion": 1,
   "pluginLists": [
-    "https://raw.githubusercontent.com/dwaraa/PR-MAXX-CS3/builds/plugins.json"
+    "https://raw.githubusercontent.com/dwaraa/MAXX-CS3/builds/plugins.json"
   ]
 }
