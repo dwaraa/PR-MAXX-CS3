@@ -2,6 +2,7 @@
 package com.tamildhool
 
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -56,19 +57,18 @@ object TamilDhoolExtractor {
             }
         }
 
-        // 4. Process each detected URL
-        for (url in candidateUrls) {
+        // 4. Process each detected URL concurrently
+        val results = candidateUrls.toList().amap { url ->
             try {
                 // Priority A: Custom player & redirect resolvers (teamstoday, vibrantpulse, mediabunny, playvk)
                 if (extractCustomPlayer(url, baseUrl, subtitleCallback, callback)) {
-                    foundAny = true
-                    continue
+                    return@amap true
                 }
 
                 // Priority B: Cloudstream universal extractor engine (Dailymotion, YouTube, etc.)
                 val loaded = loadExtractor(url, baseUrl, subtitleCallback, callback)
                 if (loaded) {
-                    foundAny = true
+                    return@amap true
                 } else if (url.contains(".m3u8", ignoreCase = true) || url.contains(".mp4", ignoreCase = true)) {
                     val isM3u8 = url.contains(".m3u8", ignoreCase = true)
                     callback(
@@ -82,19 +82,20 @@ object TamilDhoolExtractor {
                             this.quality = Qualities.Unknown.value
                         }
                     )
-                    foundAny = true
+                    return@amap true
                 } else {
                     // Priority C: Attempt redirect chain resolution if standard extractor did not resolve
                     if (resolveRedirectChainAndExtract(url, baseUrl, subtitleCallback, callback)) {
-                        foundAny = true
+                        return@amap true
                     }
                 }
             } catch (_: Exception) {
                 // Continue trying other candidate links
             }
+            false
         }
 
-        return foundAny
+        return foundAny || results.any { it }
     }
 
     private suspend fun extractCustomPlayer(
@@ -144,7 +145,7 @@ object TamilDhoolExtractor {
         var embedUrl = ""
         var finalReferer = initialReferer
 
-        for (hop in 0 until 15) {
+        for (hop in 0 until 10) {
             if (!visited.add(current)) break // Avoid infinite redirect loops
 
             val response = try {
@@ -156,7 +157,8 @@ object TamilDhoolExtractor {
                         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                         "Accept-Language" to "en-US,en;q=0.9"
                     ),
-                    allowRedirects = false
+                    allowRedirects = false,
+                    timeout = 8
                 )
             } catch (_: Exception) {
                 break

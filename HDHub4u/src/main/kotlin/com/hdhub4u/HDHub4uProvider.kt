@@ -7,6 +7,9 @@ import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.maxx.common.DomainTracker
 import com.maxx.extractors.HubExtractors
+import com.maxx.tmdb.OnDevicePosterServer
+import com.maxx.tmdb.PosterRequestSpec
+import com.maxx.tmdb.SharedTmdbClient
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
@@ -91,9 +94,22 @@ class HDHub4uProvider : MainAPI() {
                     val thumb = d.path("post_thumbnail").asText("").trim()
                     if (title.isBlank() || permalink.isBlank()) return@mapNotNull null
                     val fullUrl = fixRelativeUrl(permalink, base)
-                    val type = if (isSeriesText(title, permalink)) TvType.TvSeries else TvType.Movie
-                    newMovieSearchResponse(cleanDisplayTitle(title), fullUrl, type) {
-                        this.posterUrl = thumb.takeIf { it.startsWith("http") }
+                    val cleanTitle = cleanDisplayTitle(title)
+                    val year = Regex("""\((\d{4})\)""").find(title)?.groupValues?.get(1)?.toIntOrNull()
+                    val isTv = isSeriesText(title, permalink)
+                    val type = if (isTv) TvType.TvSeries else TvType.Movie
+                    val rawThumb = thumb.takeIf { it.startsWith("http") }
+                    val posterUrl = OnDevicePosterServer.buildFastCardPoster(
+                        title = cleanTitle,
+                        year = year,
+                        isTv = isTv,
+                        logoLang = "en",
+                        displayLang = "auto",
+                        scrapedPosterUrl = rawThumb
+                    )
+                    newMovieSearchResponse(cleanTitle, fullUrl, type) {
+                        this.posterUrl = posterUrl
+                        this.year = year
                     }
                 }
                 if (results.isNotEmpty()) return results
@@ -132,6 +148,7 @@ class HDHub4uProvider : MainAPI() {
             }
 
         val imdbUrl = doc.selectFirst("a[href*='imdb.com/title/tt']")?.attr("href")?.trim()
+        val imdbId = imdbUrl?.let { Regex("""tt\d+""").find(it)?.value }
         val plot = bodyContainer.select("p").firstOrNull { p ->
             val t = p.text().trim()
             t.length > 60 && !t.contains("HDHub4u", ignoreCase = true) && !t.contains("Download", ignoreCase = true)
@@ -141,6 +158,46 @@ class HDHub4uProvider : MainAPI() {
         val isSeries = isSeriesText(rawTitle, fullUrl) ||
             bodyContainer.select("a[href*='hdplay4u.tv/series/']").isNotEmpty() ||
             bodyContainer.select("h3, h4, p").any { Regex("""(?i)\bEPi?SODE\s*0*\d+\b""").containsMatchIn(it.text()) }
+
+        val tmdb = runCatching {
+            SharedTmdbClient.resolveDetailBlocking(cleanTitle, year, "hi", isSeries, imdbId = imdbId)
+        }.getOrNull()
+
+        val finalTitle = tmdb?.resolvedTitle()?.ifBlank { null } ?: cleanTitle
+        val finalPoster = OnDevicePosterServer.buildPosterUrl(
+            PosterRequestSpec(
+                tmdbId = tmdb?.id,
+                isTv = isSeries,
+                queryTitle = if (tmdb == null) cleanTitle else null,
+                year = tmdb?.resolvedYear() ?: year,
+                imdbId = imdbId,
+                logoLang = "en",
+                displayLang = "auto",
+                fallbackPosterUrl = tmdb?.directPosterUrl("w500") ?: posterUrl,
+                posterPath = tmdb?.posterPath,
+                genre = tmdb?.genres?.firstOrNull()?.name,
+                rating = tmdb?.voteAverage
+            )
+        ) ?: tmdb?.directPosterUrl("w500") ?: posterUrl
+        val finalBackdrop = tmdb?.backdropUrl() ?: posterUrl
+        val finalLogo = tmdb?.logoUrl("en")
+        val finalPlot = listOfNotNull(plot, tmdb?.overview?.ifBlank { null }).distinct().joinToString("\n\n").ifBlank { null }
+        val finalYear = tmdb?.resolvedYear() ?: year
+        val finalTags = tmdb?.genres?.mapNotNull { it.name }.orEmpty()
+        val finalActors = tmdb?.let { SharedTmdbClient.toActors(it) }?.ifEmpty { null }
+        val finalTrailers = tmdb?.let {
+            SharedTmdbClient.toTrailerUrls(it).map { u ->
+                TrailerData(extractorUrl = u, referer = "https://www.youtube.com/", raw = false)
+            }.toMutableList()
+        } ?: mutableListOf()
+        val syncMap = mutableMapOf<String, String>().apply {
+            if (tmdb?.id != null) {
+                put("tmdb", tmdb.id.toString())
+                (tmdb.resolvedImdbId() ?: imdbId)?.takeIf { it.isNotBlank() }?.let { put("imdb", it) }
+            } else if (!imdbId.isNullOrBlank()) {
+                put("imdb", imdbId)
+            }
+        }
 
         if (isSeries) {
             val episodeMap = extractSeriesEpisodes(bodyContainer, seasonNum)
@@ -156,13 +213,17 @@ class HDHub4uProvider : MainAPI() {
                         this.episode = epNum
                     }
                 }
-                return newTvSeriesLoadResponse(cleanTitle, fullUrl, TvType.TvSeries, episodes) {
-                    this.posterUrl = posterUrl
-                    this.year = year
-                    this.plot = plot
-                    if (imdbUrl != null) {
-                        this.recommendations = emptyList()
-                    }
+                return newTvSeriesLoadResponse(finalTitle, fullUrl, TvType.TvSeries, episodes) {
+                    this.posterUrl = finalPoster
+                    this.backgroundPosterUrl = finalBackdrop
+                    this.logoUrl = finalLogo
+                    this.year = finalYear
+                    this.plot = finalPlot
+                    this.tags = finalTags
+                    this.actors = finalActors
+                    this.trailers = finalTrailers
+                    if (syncMap.isNotEmpty()) this.syncData = syncMap
+                    tmdb?.voteAverage?.takeIf { it > 0.0 }?.let { this.score = Score.from10(it) }
                 }
             }
         }
@@ -170,10 +231,18 @@ class HDHub4uProvider : MainAPI() {
         // Movie (or series page offering quality/pack links without episode split)
         val movieLinks = collectValidLinks(bodyContainer)
         val dataJson = HDHub4uLinkData(pageUrl = fullUrl, links = movieLinks).toJson()
-        return newMovieLoadResponse(cleanTitle, fullUrl, TvType.Movie, dataJson) {
-            this.posterUrl = posterUrl
-            this.year = year
-            this.plot = plot
+        return newMovieLoadResponse(finalTitle, fullUrl, TvType.Movie, dataJson) {
+            this.posterUrl = finalPoster
+            this.backgroundPosterUrl = finalBackdrop
+            this.logoUrl = finalLogo
+            this.year = finalYear
+            this.plot = finalPlot
+            this.tags = finalTags
+            this.actors = finalActors
+            this.trailers = finalTrailers
+            if (syncMap.isNotEmpty()) this.syncData = syncMap
+            tmdb?.resolvedRuntime()?.takeIf { it > 0 }?.let { this.duration = it }
+            tmdb?.voteAverage?.takeIf { it > 0.0 }?.let { this.score = Score.from10(it) }
         }
     }
 
@@ -261,13 +330,25 @@ class HDHub4uProvider : MainAPI() {
                 .orEmpty()
             if (rawTitle.isBlank()) return@mapNotNull null
 
-            val poster = li.selectFirst("img")?.let { img ->
+            val rawPoster = li.selectFirst("img")?.let { img ->
                 img.attr("data-src").ifBlank { img.attr("src") }.trim()
             }?.takeIf { it.isNotBlank() }?.let { fixRelativeUrl(it, base) }
 
-            val type = if (isSeriesText(rawTitle, href)) TvType.TvSeries else TvType.Movie
-            newMovieSearchResponse(cleanDisplayTitle(rawTitle), fullUrl, type) {
-                this.posterUrl = poster
+            val clean = cleanDisplayTitle(rawTitle)
+            val cardYear = Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
+            val isTv = isSeriesText(rawTitle, href)
+            val type = if (isTv) TvType.TvSeries else TvType.Movie
+            val finalPoster = OnDevicePosterServer.buildFastCardPoster(
+                title = clean,
+                year = cardYear,
+                isTv = isTv,
+                logoLang = "en",
+                displayLang = "auto",
+                scrapedPosterUrl = rawPoster
+            )
+            newMovieSearchResponse(clean, fullUrl, type) {
+                this.posterUrl = finalPoster
+                this.year = cardYear
             }
         }
     }

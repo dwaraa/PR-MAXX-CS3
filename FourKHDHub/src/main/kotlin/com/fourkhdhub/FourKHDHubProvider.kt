@@ -6,6 +6,9 @@ import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.maxx.common.DomainTracker
 import com.maxx.extractors.HubExtractors
+import com.maxx.tmdb.OnDevicePosterServer
+import com.maxx.tmdb.PosterRequestSpec
+import com.maxx.tmdb.SharedTmdbClient
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
 
@@ -79,9 +82,13 @@ class FourKHDHubProvider : MainAPI() {
 
         val rawTitle = main.selectFirst("h1")?.text()?.trim()
             ?: doc.title().substringBefore(" - 4K").trim()
-        val cleanTitle = rawTitle.replace(Regex("""\s*\(\d{4}\)\s*$"""), "").trim()
+        val cleanTitle = SharedTmdbClient.cleanTitle(
+            rawTitle.replace(Regex("""\s*\(\d{4}\)\s*$"""), "").trim()
+        )
         val year = Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
             ?: Regex("""\b(19\d\d|20\d\d)\b""").find(main.text())?.groupValues?.get(1)?.toIntOrNull()
+        val imdbId = doc.selectFirst("a[href*='imdb.com/title/tt']")?.attr("href")
+            ?.let { Regex("""tt\d+""").find(it)?.value }
 
         val posterUrl = main.selectFirst("img[src]")?.let { img ->
             img.attr("data-src").ifBlank { img.attr("src") }.trim()
@@ -94,6 +101,47 @@ class FourKHDHubProvider : MainAPI() {
 
         val seasonItems = main.select(".season-item")
         val epDownloadItems = main.select(".episode-download-item")
+        val isSeries = seasonItems.isNotEmpty() || epDownloadItems.isNotEmpty()
+
+        val tmdb = runCatching {
+            SharedTmdbClient.resolveDetailBlocking(cleanTitle, year, "en", isSeries, imdbId = imdbId)
+        }.getOrNull()
+
+        val finalTitle = tmdb?.resolvedTitle()?.ifBlank { null } ?: cleanTitle
+        val finalPoster = OnDevicePosterServer.buildPosterUrl(
+            PosterRequestSpec(
+                tmdbId = tmdb?.id,
+                isTv = isSeries,
+                queryTitle = if (tmdb == null) cleanTitle else null,
+                year = tmdb?.resolvedYear() ?: year,
+                imdbId = imdbId,
+                logoLang = "en",
+                displayLang = "auto",
+                fallbackPosterUrl = tmdb?.directPosterUrl("w500") ?: posterUrl,
+                posterPath = tmdb?.posterPath,
+                genre = tmdb?.genres?.firstOrNull()?.name,
+                rating = tmdb?.voteAverage
+            )
+        ) ?: tmdb?.directPosterUrl("w500") ?: posterUrl
+        val finalBackdrop = tmdb?.backdropUrl() ?: posterUrl
+        val finalLogo = tmdb?.logoUrl("en")
+        val finalPlot = listOfNotNull(plot, tmdb?.overview?.ifBlank { null }).distinct().joinToString("\n\n").ifBlank { null }
+        val finalYear = tmdb?.resolvedYear() ?: year
+        val finalTags = tmdb?.genres?.mapNotNull { it.name }.orEmpty()
+        val finalActors = tmdb?.let { SharedTmdbClient.toActors(it) }?.ifEmpty { null }
+        val finalTrailers = tmdb?.let {
+            SharedTmdbClient.toTrailerUrls(it).map { u ->
+                TrailerData(extractorUrl = u, referer = "https://www.youtube.com/", raw = false)
+            }.toMutableList()
+        } ?: mutableListOf()
+        val syncMap = mutableMapOf<String, String>().apply {
+            if (tmdb?.id != null) {
+                put("tmdb", tmdb.id.toString())
+                (tmdb.resolvedImdbId() ?: imdbId)?.takeIf { it.isNotBlank() }?.let { put("imdb", it) }
+            } else if (!imdbId.isNullOrBlank()) {
+                put("imdb", imdbId)
+            }
+        }
 
         // TV Series: group all quality editions for each (Season, Episode)
         if (seasonItems.isNotEmpty() || epDownloadItems.isNotEmpty()) {
@@ -165,23 +213,37 @@ class FourKHDHubProvider : MainAPI() {
                         this.episode = epNum
                     }
                 }
-                return newTvSeriesLoadResponse(cleanTitle, fullUrl, TvType.TvSeries, episodes) {
-                    this.posterUrl = posterUrl
-                    this.year = year
-                    this.plot = plot
+                return newTvSeriesLoadResponse(finalTitle, fullUrl, TvType.TvSeries, episodes) {
+                    this.posterUrl = finalPoster
+                    this.backgroundPosterUrl = finalBackdrop
+                    this.logoUrl = finalLogo
+                    this.year = finalYear
+                    this.plot = finalPlot
+                    this.tags = finalTags
+                    this.actors = finalActors
+                    this.trailers = finalTrailers
+                    if (syncMap.isNotEmpty()) this.syncData = syncMap
+                    tmdb?.voteAverage?.takeIf { it > 0.0 }?.let { this.score = Score.from10(it) }
                 }
             } else if (packLinks.isNotEmpty()) {
                 val payload = FourKLinkData(fullUrl, packLinks.distinctBy { it.url }).toJson()
-                return newTvSeriesLoadResponse(cleanTitle, fullUrl, TvType.TvSeries, listOf(
+                return newTvSeriesLoadResponse(finalTitle, fullUrl, TvType.TvSeries, listOf(
                     newEpisode(payload) {
-                        this.name = "$cleanTitle (Pack)"
+                        this.name = "$finalTitle (Pack)"
                         this.season = 1
                         this.episode = 1
                     }
                 )) {
-                    this.posterUrl = posterUrl
-                    this.year = year
-                    this.plot = plot
+                    this.posterUrl = finalPoster
+                    this.backgroundPosterUrl = finalBackdrop
+                    this.logoUrl = finalLogo
+                    this.year = finalYear
+                    this.plot = finalPlot
+                    this.tags = finalTags
+                    this.actors = finalActors
+                    this.trailers = finalTrailers
+                    if (syncMap.isNotEmpty()) this.syncData = syncMap
+                    tmdb?.voteAverage?.takeIf { it > 0.0 }?.let { this.score = Score.from10(it) }
                 }
             }
         }
@@ -215,10 +277,18 @@ class FourKHDHubProvider : MainAPI() {
         }
 
         val payload = FourKLinkData(fullUrl, movieLinks).toJson()
-        return newMovieLoadResponse(cleanTitle, fullUrl, TvType.Movie, payload) {
-            this.posterUrl = posterUrl
-            this.year = year
-            this.plot = plot
+        return newMovieLoadResponse(finalTitle, fullUrl, TvType.Movie, payload) {
+            this.posterUrl = finalPoster
+            this.backgroundPosterUrl = finalBackdrop
+            this.logoUrl = finalLogo
+            this.year = finalYear
+            this.plot = finalPlot
+            this.tags = finalTags
+            this.actors = finalActors
+            this.trailers = finalTrailers
+            if (syncMap.isNotEmpty()) this.syncData = syncMap
+            tmdb?.resolvedRuntime()?.takeIf { it > 0 }?.let { this.duration = it }
+            tmdb?.voteAverage?.takeIf { it > 0.0 }?.let { this.score = Score.from10(it) }
         }
     }
 
@@ -246,17 +316,26 @@ class FourKHDHubProvider : MainAPI() {
                 .orEmpty()
             if (rawTitle.isBlank()) return@mapNotNull null
 
-            val poster = img?.let { i ->
+            val rawPoster = img?.let { i ->
                 i.attr("data-src").ifBlank { i.attr("src") }.trim()
             }?.takeIf { it.isNotBlank() }?.let { fixRelativeUrl(it, base) }
 
-            val type = if (href.contains("-series-") || card.text().contains("Series", ignoreCase = true)) {
-                TvType.TvSeries
-            } else {
-                TvType.Movie
-            }
+            val clean = SharedTmdbClient.cleanTitle(rawTitle)
+            val cardYear = Regex("""\((\d{4})\)|\b(19\d\d|20\d\d)\b""").find(rawTitle)
+                ?.let { m -> m.groupValues[1].ifBlank { m.groupValues[2] }.toIntOrNull() }
+            val isTv = href.contains("-series-") || card.text().contains("Series", ignoreCase = true)
+            val type = if (isTv) TvType.TvSeries else TvType.Movie
+            val finalPoster = OnDevicePosterServer.buildFastCardPoster(
+                title = clean,
+                year = cardYear,
+                isTv = isTv,
+                logoLang = "en",
+                displayLang = "auto",
+                scrapedPosterUrl = rawPoster
+            )
             newMovieSearchResponse(rawTitle, fullUrl, type) {
-                this.posterUrl = poster
+                this.posterUrl = finalPoster
+                this.year = cardYear
             }
         }
     }

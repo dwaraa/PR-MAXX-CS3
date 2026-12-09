@@ -1,4 +1,4 @@
-version = 7
+version = 8
 
 cloudstream {
     description = "Watch & stream Tamil, Telugu, Hindi, Malayalam, Kannada & English movies and web series from 1TamilMV with Seedr/TorBox Debrid & Torrent streaming"

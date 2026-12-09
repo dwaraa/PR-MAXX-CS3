@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "Watch & stream Telugu, Tamil, Hindi, Malayalam & Hollywood movies/series from MovieRulz with direct players & Seedr/TorBox Debrid"

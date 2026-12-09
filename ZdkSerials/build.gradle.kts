@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "Watch latest Indian TV serials & reality shows in Tamil, Telugu, Hindi, Kannada, Marathi, and Bengali from ZDK Serials"

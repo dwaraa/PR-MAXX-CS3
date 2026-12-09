@@ -9,6 +9,7 @@ import org.jsoup.Jsoup
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class TamilUltraProvider : MainAPI() {
     override var mainUrl = "https://tamilultra.nl"
@@ -19,52 +20,61 @@ class TamilUltraProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Live, TvType.Movie)
 
     override val mainPage = mainPageOf(
-        MainPageData(name = "All Live Channels", data = "movies?per_page=30", horizontalImages = false),
-        MainPageData(name = "Sports Live", data = "movies?genres=174&per_page=30", horizontalImages = false),
-        MainPageData(name = "Tamil Entertainment", data = "movies?genres=160&per_page=30", horizontalImages = false),
-        MainPageData(name = "Tamil News", data = "movies?genres=158&per_page=30", horizontalImages = false),
-        MainPageData(name = "Tamil Movies Live", data = "movies?genres=270&per_page=30", horizontalImages = false),
-        MainPageData(name = "Tamil Kids", data = "movies?genres=269&per_page=30", horizontalImages = false),
-        MainPageData(name = "Tamil Music", data = "movies?genres=268&per_page=30", horizontalImages = false),
-        MainPageData(name = "Tamil Infotainment", data = "movies?genres=271&per_page=30", horizontalImages = false)
+        MainPageData(name = "All Live Channels", data = "movies?per_page=25", horizontalImages = false),
+        MainPageData(name = "Sports Live", data = "movies?genres=174&per_page=25", horizontalImages = false),
+        MainPageData(name = "Tamil Entertainment", data = "movies?genres=160&per_page=25", horizontalImages = false),
+        MainPageData(name = "Tamil News", data = "movies?genres=158&per_page=25", horizontalImages = false),
+        MainPageData(name = "Tamil Movies Live", data = "movies?genres=270&per_page=25", horizontalImages = false),
+        MainPageData(name = "Tamil Kids", data = "movies?genres=269&per_page=25", horizontalImages = false),
+        MainPageData(name = "Tamil Music", data = "movies?genres=268&per_page=25", horizontalImages = false),
+        MainPageData(name = "Tamil Infotainment", data = "movies?genres=271&per_page=25", horizontalImages = false)
     )
+
+    companion object {
+        private const val WP_FIELDS = "id,title,link,_links,_embedded"
+        private const val CACHE_TTL_MS = 10L * 60L * 1000L
+        private val responseCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    }
 
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept" to "application/json, text/plain, */*"
     )
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val endpoint = "$mainUrl/wp-json/wp/v2/${request.data}&page=$page&_embed=1"
-        val response = try {
-            app.get(endpoint, headers = defaultHeaders)
+    private suspend fun cachedGet(url: String, timeoutSec: Long = 10): String? {
+        val now = System.currentTimeMillis()
+        val cached = responseCache[url]
+        if (cached != null && now - cached.first < CACHE_TTL_MS) return cached.second
+        val res = try {
+            app.get(url, headers = defaultHeaders, timeout = timeoutSec)
         } catch (_: Exception) {
             null
-        }
+        } ?: return null
+        if (res.code !in 200..299) return null
+        val text = res.text
+        if (text.isNotBlank()) responseCache[url] = now to text
+        return text
+    }
 
-        if (response == null || response.code !in 200..299) {
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val endpoint = "$mainUrl/wp-json/wp/v2/${request.data}&page=$page&_embed=wp:featuredmedia&_fields=$WP_FIELDS"
+        val jsonText = cachedGet(endpoint)
+
+        if (jsonText.isNullOrBlank()) {
             return newHomePageResponse(
                 listOf(HomePageList(request.name, emptyList(), isHorizontalImages = false)),
                 hasNext = false
             )
         }
 
-        val totalPages = response.headers["X-WP-TotalPages"]?.toIntOrNull()
-            ?: response.headers["x-wp-totalpages"]?.toIntOrNull()
-
         val movies = try {
-            parseJson<List<WpMovieItem>>(response.text)
+            parseJson<List<WpMovieItem>>(jsonText)
         } catch (_: Exception) {
             emptyList()
         }
 
         val homeItems = movies.mapNotNull { toSearchResponse(it) }
-
-        val hasNext = when {
-            totalPages != null -> page < totalPages
-            movies.size >= 30 -> true
-            else -> false
-        }
+        val hasNext = movies.size >= 25
 
         return newHomePageResponse(
             listOf(HomePageList(request.name, homeItems, isHorizontalImages = false)),
@@ -74,16 +84,11 @@ class TamilUltraProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val endpoint = "$mainUrl/wp-json/wp/v2/movies?search=$encoded&_embed=1&per_page=30"
-        val response = try {
-            app.get(endpoint, headers = defaultHeaders)
-        } catch (_: Exception) {
-            return emptyList()
-        }
-        if (response.code !in 200..299) return emptyList()
+        val endpoint = "$mainUrl/wp-json/wp/v2/movies?search=$encoded&_embed=wp:featuredmedia&_fields=$WP_FIELDS&per_page=25"
+        val jsonText = cachedGet(endpoint) ?: return emptyList()
 
         val movies = try {
-            parseJson<List<WpMovieItem>>(response.text)
+            parseJson<List<WpMovieItem>>(jsonText)
         } catch (_: Exception) {
             emptyList()
         }
@@ -119,7 +124,7 @@ class TamilUltraProvider : MainAPI() {
 
         // 1. Fetch channel page HTML
         val response = try {
-            app.get(cleanUrl, headers = defaultHeaders)
+            app.get(cleanUrl, headers = defaultHeaders, timeout = 10)
         } catch (_: Exception) {
             null
         }
@@ -200,7 +205,7 @@ class TamilUltraProvider : MainAPI() {
         val slug = cleanUrl.removeSuffix("/").substringAfterLast("/")
         if (slug.isNotBlank() && (postId == null || title.isNullOrBlank() || poster.isNullOrBlank())) {
             val wpRes = try {
-                app.get("$mainUrl/wp-json/wp/v2/movies?slug=$slug&_embed=1", headers = defaultHeaders)
+                app.get("$mainUrl/wp-json/wp/v2/movies?slug=$slug&_embed=wp:featuredmedia,wp:term&_fields=$WP_FIELDS", headers = defaultHeaders, timeout = 8)
             } catch (_: Exception) {
                 null
             }
@@ -266,29 +271,28 @@ class TamilUltraProvider : MainAPI() {
             TamilUltraPassData(postId = singleId, options = listOf(PlayerOption("1", "Stream 1")))
         }
 
-        var foundLink = false
-
-        for (opt in passData.options) {
+        val results = passData.options.amap { opt ->
             val dooUrl = "$mainUrl/wp-json/dooplayer/v2/${passData.postId}/movie/${opt.nume}"
             val res = try {
                 app.get(
                     dooUrl,
                     referer = passData.pageUrl ?: "$mainUrl/",
-                    headers = defaultHeaders
+                    headers = defaultHeaders,
+                    timeout = 8
                 )
             } catch (_: Exception) {
-                continue
+                return@amap false
             }
 
-            if (res.code !in 200..299) continue
+            if (res.code !in 200..299) return@amap false
             val doo = try {
                 parseJson<DooPlayerResponse>(res.text)
             } catch (_: Exception) {
-                continue
+                return@amap false
             }
 
-            val embed = doo.embedUrl ?: continue
-            if (embed.isBlank() || embed == "null" || embed == "false") continue
+            val embed = doo.embedUrl ?: return@amap false
+            if (embed.isBlank() || embed == "null" || embed == "false") return@amap false
 
             val fullEmbed = when {
                 embed.startsWith("http://") || embed.startsWith("https://") -> embed
@@ -296,11 +300,10 @@ class TamilUltraProvider : MainAPI() {
                 else -> "$mainUrl/$embed"
             }
 
-            val linkSuccess = extractPlayerLink(fullEmbed, opt.title, passData.pageUrl, callback, subtitleCallback)
-            if (linkSuccess) foundLink = true
+            extractPlayerLink(fullEmbed, opt.title, passData.pageUrl, callback, subtitleCallback)
         }
 
-        return foundLink
+        return results.any { it }
     }
 
     private suspend fun extractPlayerLink(

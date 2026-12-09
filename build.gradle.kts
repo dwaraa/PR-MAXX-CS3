@@ -50,14 +50,18 @@ subprojects {
         }
 
         sourceSets {
+            val mainJava = getByName("main").java
             if (project.name in setOf("TamilMV", "MovieRulz")) {
-                getByName("main").java.srcDirs("../shared/debrid/src/main/kotlin")
+                mainJava.srcDir("../shared/debrid/src/main/kotlin")
             }
             if (project.name in setOf("HDHub4u", "FourKHDHub")) {
-                getByName("main").java.srcDirs("../shared/extractors/src/main/kotlin")
+                mainJava.srcDir("../shared/extractors/src/main/kotlin")
             }
             if (project.name in setOf("MovieRulz", "HDHub4u", "FourKHDHub")) {
-                getByName("main").java.srcDirs("../shared/common/src/main/kotlin")
+                mainJava.srcDir("../shared/common/src/main/kotlin")
+            }
+            if (project.name !in setOf("TamilDhool", "ZdkSerials")) {
+                mainJava.srcDir("../shared/tmdb/src/main/kotlin")
             }
         }
 

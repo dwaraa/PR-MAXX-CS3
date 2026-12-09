@@ -6,7 +6,11 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.maxx.tmdb.OnDevicePosterServer
+import com.maxx.tmdb.PosterRequestSpec
+import com.maxx.tmdb.SharedTmdbClient
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 class EinthusanProvider : MainAPI() {
     override var name = "Einthusan"
@@ -82,6 +86,9 @@ class EinthusanProvider : MainAPI() {
             "Accept-Language" to "en-US,en;q=0.9"
         )
 
+        private const val REC_CACHE_TTL_MS = 10L * 60L * 1000L
+        private val recDocCache = ConcurrentHashMap<String, Pair<Long, org.jsoup.nodes.Document>>()
+
         fun fixUrl(url: String): String {
             return when {
                 url.startsWith("//") -> "https:$url"
@@ -135,58 +142,37 @@ class EinthusanProvider : MainAPI() {
             var standardFound = false
             var uhdFound = false
 
-            // 1. Direct CDN MP4 extraction FIRST for all movies:
-            // UHD: https://cdn2.einthusan.io/etv/content/B$movieId.mp4
-            // HD:  https://cdn2.einthusan.io/etv/content/D$movieId.mp4
-            val cdnHosts = listOf("cdn2", "cdn1")
-            for (cdn in cdnHosts) {
-                if (!uhdFound) {
-                    val uhdUrl = "https://$cdn.einthusan.io/etv/content/B$movieId.mp4"
-                    try {
-                        val head = app.head(uhdUrl, headers = DEFAULT_HEADERS, timeout = 4)
-                        if (head.code in 200..299) {
-                            callback(
-                                newExtractorLink(
-                                    source = "Einthusan 4K UHD",
-                                    name = "Einthusan - 4K UHD (Direct MP4)",
-                                    url = uhdUrl,
-                                    type = ExtractorLinkType.VIDEO
-                                ) {
-                                    this.referer = "https://einthusan.tv/"
-                                    this.quality = Qualities.P2160.value
-                                }
-                            )
-                            uhdFound = true
-                        }
-                    } catch (_: Exception) {}
-                }
-
-                if (!standardFound) {
-                    val hdUrl = "https://$cdn.einthusan.io/etv/content/D$movieId.mp4"
-                    try {
-                        val head = app.head(hdUrl, headers = DEFAULT_HEADERS, timeout = 4)
-                        if (head.code in 200..299) {
-                            callback(
-                                newExtractorLink(
-                                    source = "Einthusan HD",
-                                    name = "Einthusan - 1080p Full HD (Direct MP4)",
-                                    url = hdUrl,
-                                    type = ExtractorLinkType.VIDEO
-                                ) {
-                                    this.referer = "https://einthusan.tv/"
-                                    this.quality = Qualities.P1080.value
-                                }
-                            )
-                            standardFound = true
-                        }
-                    } catch (_: Exception) {}
-                }
-
-                if (uhdFound && standardFound) break
+            // 1. Direct CDN MP4 extraction FIRST (concurrent across cdn2/cdn1 UHD + HD)
+            val cdnCandidates = listOf("cdn2", "cdn1").flatMap { cdn ->
+                listOf(
+                    Triple("https://$cdn.einthusan.io/etv/content/B$movieId.mp4", "Einthusan 4K UHD" to "Einthusan - 4K UHD (Direct MP4)", Qualities.P2160.value),
+                    Triple("https://$cdn.einthusan.io/etv/content/D$movieId.mp4", "Einthusan HD" to "Einthusan - 1080p Full HD (Direct MP4)", Qualities.P1080.value)
+                )
             }
+            val foundCdnLinks = cdnCandidates.amap { (cdnUrl, labels, qual) ->
+                try {
+                    val head = app.head(cdnUrl, headers = DEFAULT_HEADERS, timeout = 4)
+                    if (head.code in 200..299) Triple(cdnUrl, labels, qual) else null
+                } catch (_: Exception) {
+                    null
+                }
+            }.filterNotNull()
 
-            // If direct links were found on CDN, return them immediately
-            if (uhdFound || standardFound) {
+            if (foundCdnLinks.isNotEmpty()) {
+                foundCdnLinks.distinctBy { it.third }.sortedByDescending { it.third }.forEach { (cdnUrl, labels, qual) ->
+                    callback(
+                        newExtractorLink(
+                            source = labels.first,
+                            name = labels.second,
+                            url = cdnUrl,
+                            type = ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = "https://einthusan.tv/"
+                            this.quality = qual
+                        }
+                    )
+                    if (qual == Qualities.P2160.value) uhdFound = true else standardFound = true
+                }
                 return true
             }
 
@@ -311,12 +297,11 @@ class EinthusanProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        TmdbHelper.ensurePosterWorkerChecked()
         val separator = if (request.data.contains("?")) "&" else "?"
         val url = "$mainUrl/${request.data}${separator}page=$page"
 
         val response = try {
-            app.get(url, headers = DEFAULT_HEADERS)
+            app.get(url, headers = DEFAULT_HEADERS, timeout = 12)
         } catch (_: Exception) {
             null
         }
@@ -345,14 +330,13 @@ class EinthusanProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        TmdbHelper.ensurePosterWorkerChecked()
         val encoded = URLEncoder.encode(query, "UTF-8")
         val languages = listOf("tamil", "telugu", "hindi", "malayalam", "kannada", "bengali", "marathi", "punjabi")
 
         val results = languages.amap { lang ->
             val searchUrl = "$mainUrl/movie/results/?query=$encoded&lang=$lang"
             val doc = try {
-                app.get(searchUrl, headers = DEFAULT_HEADERS).document
+                app.get(searchUrl, headers = DEFAULT_HEADERS, timeout = 10).document
             } catch (_: Exception) {
                 null
             } ?: return@amap emptyList()
@@ -364,9 +348,8 @@ class EinthusanProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        TmdbHelper.ensurePosterWorkerChecked()
         val fixedUrl = fixUrl(url)
-        val doc = app.get(fixedUrl, headers = DEFAULT_HEADERS).document
+        val doc = app.get(fixedUrl, headers = DEFAULT_HEADERS, timeout = 12).document
 
         val summary = doc.selectFirst("section#UIMovieSummary")
         val rawTitle = summary?.selectFirst("a.title h2, a.title h3, a.title, h1, h2, h3")?.text()?.trim()
@@ -381,7 +364,8 @@ class EinthusanProvider : MainAPI() {
             ?: doc.selectFirst("img.cover, a#movie_cover_link img, img")?.attr("src")?.let { fixUrl(it) }
 
         val displayLang = extractLanguage(fixedUrl, yearText ?: doc.text())
-        val isoLang = TmdbHelper.toIso6391(displayLang)
+        val isoLang = SharedTmdbClient.toIso6391(displayLang)
+        val cleanRaw = SharedTmdbClient.cleanTitle(rawTitle)
 
         val scrapedActors = summary?.select(".professionals .prof")?.mapNotNull { prof ->
             val actorName = prof.selectFirst("p")?.text()?.trim() ?: return@mapNotNull null
@@ -391,26 +375,62 @@ class EinthusanProvider : MainAPI() {
 
         val scrapedTags = summary?.select(".info span, .info p")?.map { it.text().trim() }?.filter { it.isNotBlank() }
 
-        // Fetch rich TMDB metadata: transparent logo, 4K/HD backdrop, posters, trailers, cast pictures & ratings
-        val tmdb = try {
-            TmdbHelper.getMovieMetadata(rawTitle, scrapedYear, isoLang)
-        } catch (_: Exception) {
-            null
+        // Fetch TMDB detail and language recommendations concurrently
+        var tmdb: com.maxx.tmdb.TmdbDetail? = null
+        var recDoc: org.jsoup.nodes.Document? = null
+        listOf(0, 1).amap { task ->
+            if (task == 0) {
+                tmdb = try {
+                    SharedTmdbClient.resolveDetailBlocking(cleanRaw, scrapedYear, isoLang, isTv = false)
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                val langKey = displayLang.lowercase()
+                val now = System.currentTimeMillis()
+                val cached = recDocCache[langKey]
+                recDoc = if (cached != null && now - cached.first < REC_CACHE_TTL_MS) {
+                    cached.second
+                } else {
+                    try {
+                        val recUrl = "$mainUrl/movie/results/?find=Popularity&lang=$langKey&ptype=view&tp=l30d"
+                        val d = app.get(recUrl, headers = DEFAULT_HEADERS, timeout = 8).document
+                        recDocCache[langKey] = now to d
+                        d
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
         }
 
-        val baseTitle = tmdb?.title ?: TmdbHelper.cleanMovieTitle(rawTitle)
+        val resolvedTmdb = tmdb
+        val baseTitle = resolvedTmdb?.resolvedTitle()?.ifBlank { null } ?: cleanRaw
         val finalTitle = if (baseTitle.contains(displayLang, ignoreCase = true)) {
             baseTitle
         } else {
             "$baseTitle ($displayLang)"
         }
 
-        val posterCandidate = tmdb?.getPosterUrl(isoLang) ?: scrapedCover
-        val finalPoster = TmdbHelper.getPosterWithLanguage(tmdb?.id, posterCandidate, displayLang)
-        val finalBackdrop = tmdb?.getBackdropUrl() ?: scrapedCover
-        val finalLogo = tmdb?.getLogoUrl(isoLang)
-        val basePlot = tmdb?.overview?.ifBlank { null } ?: scrapedPlot
-        val finalYear = tmdb?.getYear() ?: scrapedYear
+        val tmdbPoster = resolvedTmdb?.directPosterUrl("w500")
+        val finalPoster = OnDevicePosterServer.buildPosterUrl(
+            PosterRequestSpec(
+                tmdbId = resolvedTmdb?.id,
+                isTv = false,
+                queryTitle = if (resolvedTmdb == null) cleanRaw else null,
+                year = resolvedTmdb?.resolvedYear() ?: scrapedYear,
+                logoLang = isoLang,
+                displayLang = displayLang,
+                fallbackPosterUrl = tmdbPoster ?: scrapedCover,
+                posterPath = resolvedTmdb?.posterPath,
+                genre = resolvedTmdb?.genres?.firstOrNull()?.name,
+                rating = resolvedTmdb?.voteAverage
+            )
+        ) ?: tmdbPoster ?: scrapedCover
+        val finalBackdrop = resolvedTmdb?.backdropUrl() ?: scrapedCover
+        val finalLogo = resolvedTmdb?.logoUrl(isoLang)
+        val basePlot = resolvedTmdb?.overview?.ifBlank { null } ?: scrapedPlot
+        val finalYear = resolvedTmdb?.resolvedYear() ?: scrapedYear
         val finalPlot = buildString {
             append("Language: $displayLang • Year: ${finalYear ?: "N/A"}")
             if (!basePlot.isNullOrBlank()) {
@@ -418,20 +438,19 @@ class EinthusanProvider : MainAPI() {
                 append(basePlot)
             }
         }
-        val finalTags = tmdb?.genres?.mapNotNull { it.name }?.ifEmpty { null } ?: scrapedTags
-        val finalActors = tmdb?.let { TmdbHelper.toActors(it) }?.ifEmpty { null } ?: scrapedActors
-        val finalTrailers = tmdb?.let { TmdbHelper.toTrailers(it) }?.toMutableList() ?: mutableListOf()
+        val finalTags = resolvedTmdb?.genres?.mapNotNull { it.name }?.ifEmpty { null } ?: scrapedTags
+        val finalActors = resolvedTmdb?.let { SharedTmdbClient.toActors(it) }?.ifEmpty { null } ?: scrapedActors
+        val finalTrailers = resolvedTmdb?.let {
+            SharedTmdbClient.toTrailerUrls(it).map { u ->
+                TrailerData(extractorUrl = u, referer = "https://www.youtube.com/", raw = false)
+            }.toMutableList()
+        } ?: mutableListOf()
 
-        // Fetch real recommendations from Einthusan in the same language (only movies that exist on Einthusan)
-        val finalRecs = try {
-            val recUrl = "$mainUrl/movie/results/?find=Popularity&lang=${displayLang.lowercase()}&ptype=view&tp=l30d"
-            val recDoc = app.get(recUrl, headers = DEFAULT_HEADERS).document
-            parseMovieList(recDoc, defaultLanguage = displayLang)
+        val finalRecs = recDoc?.let { d ->
+            parseMovieList(d, defaultLanguage = displayLang)
                 .filter { it.url != fixedUrl }
                 .take(15)
-        } catch (_: Exception) {
-            emptyList()
-        }
+        } ?: emptyList()
 
         return newMovieLoadResponse(finalTitle, fixedUrl, TvType.Movie, fixedUrl) {
             this.posterUrl = finalPoster
@@ -444,17 +463,19 @@ class EinthusanProvider : MainAPI() {
             this.trailers = finalTrailers
             this.recommendations = finalRecs
 
-            if (tmdb != null) {
-                if (tmdb.runtime != null && tmdb.runtime > 0) {
-                    this.duration = tmdb.runtime
+            if (resolvedTmdb?.id != null) {
+                val rt = resolvedTmdb.resolvedRuntime()
+                if (rt != null && rt > 0) {
+                    this.duration = rt
                 }
-                if (tmdb.voteAverage != null && tmdb.voteAverage > 0.0) {
-                    this.score = Score.from10(tmdb.voteAverage)
+                if (resolvedTmdb.voteAverage != null && resolvedTmdb.voteAverage > 0.0) {
+                    this.score = Score.from10(resolvedTmdb.voteAverage)
                 }
                 val syncMap = mutableMapOf<String, String>()
-                syncMap["tmdb"] = tmdb.id.toString()
-                if (!tmdb.imdbId.isNullOrBlank()) {
-                    syncMap["imdb"] = tmdb.imdbId
+                syncMap["tmdb"] = resolvedTmdb.id.toString()
+                val imdb = resolvedTmdb.resolvedImdbId()
+                if (!imdb.isNullOrBlank()) {
+                    syncMap["imdb"] = imdb
                 }
                 this.syncData = syncMap
             }
@@ -470,7 +491,7 @@ class EinthusanProvider : MainAPI() {
         return extractEinthusanLinks(data, callback)
     }
 
-    private suspend fun parseMovieList(
+    private fun parseMovieList(
         doc: org.jsoup.nodes.Document,
         defaultLanguage: String? = null
     ): List<SearchResponse> {
@@ -478,12 +499,11 @@ class EinthusanProvider : MainAPI() {
             doc.select("li:has(a[href*=/movie/watch/])")
         }
 
-        val items = movieElements.amap { li ->
-            val watchLinkTag = li.selectFirst("a[href*=/movie/watch/]") ?: return@amap null
+        val items = movieElements.mapNotNull { li ->
+            val watchLinkTag = li.selectFirst("a[href*=/movie/watch/]") ?: return@mapNotNull null
             val rawHref = watchLinkTag.attr("href")
-            if (rawHref.isBlank()) return@amap null
+            if (rawHref.isBlank()) return@mapNotNull null
 
-            // Ensure URL preserves language so language variants are separate content items
             val normalizedHref = if (defaultLanguage != null && (rawHref.endsWith("?lang=") || !rawHref.contains("lang="))) {
                 if (rawHref.endsWith("?lang=")) "${rawHref}$defaultLanguage" else "$rawHref?lang=$defaultLanguage"
             } else {
@@ -492,15 +512,15 @@ class EinthusanProvider : MainAPI() {
             val movieUrl = fixUrl(normalizedHref)
 
             val titleTag = li.selectFirst("a.title h2, a.title h3, a.title, h2, h3")
-            val title = titleTag?.text()?.trim() ?: return@amap null
-            if (title.isBlank()) return@amap null
+            val title = titleTag?.text()?.trim() ?: return@mapNotNull null
+            if (title.isBlank()) return@mapNotNull null
 
-            val cleanTitle = TmdbHelper.cleanMovieTitle(title)
+            val cleanTitle = SharedTmdbClient.cleanTitle(title)
             val infoText = li.selectFirst(".info p")?.text()
             val cardYear = Regex("""\b(19\d{2}|20\d{2})\b""").find(infoText ?: "")?.value?.toIntOrNull()
 
             val cardLang = extractLanguage(movieUrl, infoText, defaultLanguage ?: "Tamil")
-            val isoLang = TmdbHelper.toIso6391(cardLang)
+            val isoLang = SharedTmdbClient.toIso6391(cardLang)
 
             val displayTitle = if (cleanTitle.contains(cardLang, ignoreCase = true)) {
                 cleanTitle
@@ -510,20 +530,20 @@ class EinthusanProvider : MainAPI() {
 
             val scrapedCover = li.selectFirst("a#movie_cover_link img, .block1 img, img")?.attr("src")?.let { fixUrl(it) }
 
-            // Resolve TMDB poster with language badge, cleanly falling back to Einthusan native cover
-            val tmdb = try {
-                TmdbHelper.getMovieMetadata(cleanTitle, cardYear, isoLang)
-            } catch (_: Exception) {
-                null
-            }
-            val posterCandidate = tmdb?.getPosterUrl(isoLang) ?: scrapedCover
-            val finalPosterUrl = TmdbHelper.getPosterWithLanguage(tmdb?.id, posterCandidate, cardLang)
+            val finalPosterUrl = OnDevicePosterServer.buildFastCardPoster(
+                title = cleanTitle,
+                year = cardYear,
+                isTv = false,
+                logoLang = isoLang,
+                displayLang = cardLang,
+                scrapedPosterUrl = scrapedCover
+            )
 
             newMovieSearchResponse(displayTitle, movieUrl, TvType.Movie) {
                 this.posterUrl = finalPosterUrl
                 this.year = cardYear
             }
-        }.filterNotNull()
+        }
 
         return items.distinctBy { it.url }
     }

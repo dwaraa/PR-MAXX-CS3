@@ -9,6 +9,9 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.maxx.common.DomainTracker
 import com.maxx.debrid.DebridManager
 import com.maxx.debrid.TorrentSource
+import com.maxx.tmdb.OnDevicePosterServer
+import com.maxx.tmdb.PosterRequestSpec
+import com.maxx.tmdb.SharedTmdbClient
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
@@ -61,7 +64,7 @@ class MovieRulzProvider : MainAPI() {
     }
 
     private suspend fun fetchDoc(url: String, referer: String? = null): Document {
-        val resp = app.get(url, headers = DEFAULT_HEADERS, referer = referer, interceptor = cfKiller)
+        val resp = app.get(url, headers = DEFAULT_HEADERS, referer = referer, interceptor = cfKiller, timeout = 12)
         return resp.document
     }
 
@@ -162,25 +165,77 @@ class MovieRulzProvider : MainAPI() {
         val isSeries = rawTitle.contains(Regex("""(?i)\bSeason\s+\d+\b""")) ||
             content.select("a[href*='/category/web-series'], a[href*='-web-series']").isNotEmpty()
 
+        val displayLang = detectDisplayLanguage(rawTitle)
+        val isoLang = if (displayLang == "auto") "hi" else SharedTmdbClient.toIso6391(displayLang)
+        val tmdb = runCatching {
+            SharedTmdbClient.resolveDetailBlocking(cleanTitle, year, isoLang, isSeries)
+        }.getOrNull()
+
+        val finalTitle = tmdb?.resolvedTitle()?.ifBlank { null } ?: cleanTitle
+        val finalPoster = OnDevicePosterServer.buildPosterUrl(
+            PosterRequestSpec(
+                tmdbId = tmdb?.id,
+                isTv = isSeries,
+                queryTitle = if (tmdb == null) cleanTitle else null,
+                year = tmdb?.resolvedYear() ?: year,
+                logoLang = isoLang,
+                displayLang = displayLang,
+                fallbackPosterUrl = tmdb?.directPosterUrl("w500") ?: posterUrl,
+                posterPath = tmdb?.posterPath,
+                genre = tmdb?.genres?.firstOrNull()?.name,
+                rating = tmdb?.voteAverage
+            )
+        ) ?: tmdb?.directPosterUrl("w500") ?: posterUrl
+        val finalBackdrop = tmdb?.backdropUrl() ?: posterUrl
+        val finalLogo = tmdb?.logoUrl(isoLang)
+        val finalPlot = listOfNotNull(plot, tmdb?.overview?.ifBlank { null }).distinct().joinToString("\n\n").ifBlank { null }
+        val finalTags = if (tags.isNotEmpty()) tags else tmdb?.genres?.mapNotNull { it.name }.orEmpty()
+        val finalActors = tmdb?.let { SharedTmdbClient.toActors(it) }?.ifEmpty { null }
+        val finalTrailers = tmdb?.let {
+            SharedTmdbClient.toTrailerUrls(it).map { u ->
+                TrailerData(extractorUrl = u, referer = "https://www.youtube.com/", raw = false)
+            }.toMutableList()
+        } ?: mutableListOf()
+        val finalYear = tmdb?.resolvedYear() ?: year
+        val syncMap = mutableMapOf<String, String>().apply {
+            if (tmdb?.id != null) {
+                put("tmdb", tmdb.id.toString())
+                tmdb.resolvedImdbId()?.takeIf { it.isNotBlank() }?.let { put("imdb", it) }
+            }
+        }
+
         return if (isSeries) {
-            newTvSeriesLoadResponse(cleanTitle, normalizedUrl, TvType.TvSeries, listOf(
+            newTvSeriesLoadResponse(finalTitle, normalizedUrl, TvType.TvSeries, listOf(
                 newEpisode(payload) {
-                    this.name = cleanTitle
+                    this.name = finalTitle
                     this.season = Regex("""(?i)Season\s*(\d+)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 1
                     this.episode = 1
                 }
             )) {
-                this.posterUrl = posterUrl
-                this.year = year
-                this.plot = plot
-                this.tags = tags
+                this.posterUrl = finalPoster
+                this.backgroundPosterUrl = finalBackdrop
+                this.logoUrl = finalLogo
+                this.year = finalYear
+                this.plot = finalPlot
+                this.tags = finalTags
+                this.actors = finalActors
+                this.trailers = finalTrailers
+                if (syncMap.isNotEmpty()) this.syncData = syncMap
+                tmdb?.voteAverage?.takeIf { it > 0.0 }?.let { this.score = Score.from10(it) }
             }
         } else {
-            newMovieLoadResponse(cleanTitle, normalizedUrl, TvType.Movie, payload) {
-                this.posterUrl = posterUrl
-                this.year = year
-                this.plot = plot
-                this.tags = tags
+            newMovieLoadResponse(finalTitle, normalizedUrl, TvType.Movie, payload) {
+                this.posterUrl = finalPoster
+                this.backgroundPosterUrl = finalBackdrop
+                this.logoUrl = finalLogo
+                this.year = finalYear
+                this.plot = finalPlot
+                this.tags = finalTags
+                this.actors = finalActors
+                this.trailers = finalTrailers
+                if (syncMap.isNotEmpty()) this.syncData = syncMap
+                tmdb?.resolvedRuntime()?.takeIf { it > 0 }?.let { this.duration = it }
+                tmdb?.voteAverage?.takeIf { it > 0.0 }?.let { this.score = Score.from10(it) }
             }
         }
     }
@@ -235,14 +290,43 @@ class MovieRulzProvider : MainAPI() {
                 .orEmpty()
             if (rawTitle.isBlank()) return@mapNotNull null
 
-            val poster = card.selectFirst("img")?.let { img ->
+            val rawPoster = card.selectFirst("img")?.let { img ->
                 img.attr("data-src").ifBlank { img.attr("src") }.trim()
             }?.takeIf { it.isNotBlank() }?.let { fixRelativeUrl(it, base) }
 
-            val type = if (rawTitle.contains(Regex("""(?i)\bSeason\s+\d+\b"""))) TvType.TvSeries else TvType.Movie
-            newMovieSearchResponse(cleanMovieTitle(rawTitle), fullUrl, type) {
-                this.posterUrl = poster
+            val clean = cleanMovieTitle(rawTitle)
+            val cardYear = Regex("""\((\d{4})\)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
+            val langDisplay = detectDisplayLanguage(rawTitle)
+            val isTv = rawTitle.contains(Regex("""(?i)\bSeason\s+\d+\b"""))
+            val type = if (isTv) TvType.TvSeries else TvType.Movie
+            val finalPoster = OnDevicePosterServer.buildFastCardPoster(
+                title = clean,
+                year = cardYear,
+                isTv = isTv,
+                logoLang = "en",
+                displayLang = langDisplay,
+                scrapedPosterUrl = rawPoster
+            )
+            newMovieSearchResponse(clean, fullUrl, type) {
+                this.posterUrl = finalPoster
+                this.year = cardYear
             }
+        }
+    }
+
+    private fun detectDisplayLanguage(rawTitle: String): String {
+        val lower = rawTitle.lowercase()
+        val found = buildList {
+            if ("telugu" in lower) add("Telugu")
+            if ("tamil" in lower) add("Tamil")
+            if ("hindi" in lower || "bollywood" in lower) add("Hindi")
+            if ("malayalam" in lower) add("Malayalam")
+            if ("kannada" in lower) add("Kannada")
+        }
+        return when {
+            found.isEmpty() -> "auto"
+            found.size == 1 -> found[0]
+            else -> found.take(2).joinToString(" + ")
         }
     }
 

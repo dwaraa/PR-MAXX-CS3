@@ -4,6 +4,11 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.maxx.tmdb.OnDevicePosterServer
+import com.maxx.tmdb.PosterRequestSpec
+import com.maxx.tmdb.SharedTmdbClient
+import com.maxx.tmdb.TmdbSearchResponse
+import com.maxx.tmdb.TmdbSearchResult
 import java.net.URLEncoder
 
 class SpecialityStreamProvider : MainAPI() {
@@ -15,112 +20,40 @@ class SpecialityStreamProvider : MainAPI() {
     override val hasQuickSearch = true
 
     companion object {
-        private const val TMDB_API_KEY = "e6333b32409e02a4a6eba6fb7ff866bb"
+        private const val TMDB_API_KEY = SharedTmdbClient.TMDB_API_KEY
         private const val TMDB_BASE_URL = "https://api.themoviedb.org/3"
-        private const val POSTER_WORKER_URL = "https://bp-cs3.devs-10f.workers.dev"
 
-        private val ISO_TO_DISPLAY_LANG = mapOf(
-            "ta" to "Tamil",
-            "te" to "Telugu",
-            "hi" to "Hindi",
-            "ml" to "Malayalam",
-            "kn" to "Kannada",
-            "en" to "English",
-            "ja" to "Japanese",
-            "ko" to "Korean",
-            "zh" to "Chinese",
-            "es" to "Spanish",
-            "fr" to "French",
-            "de" to "German",
-            "it" to "Italian",
-            "ru" to "Russian",
-            "pt" to "Portuguese",
-            "tr" to "Turkish",
-            "ar" to "Arabic",
-            "bn" to "Bengali",
-            "mr" to "Marathi",
-            "pa" to "Punjabi"
-        )
+        fun getDisplayLanguage(isoOrName: String?): String =
+            SharedTmdbClient.toDisplayLanguage(isoOrName)
 
-        fun getDisplayLanguage(isoOrName: String?): String {
-            if (isoOrName.isNullOrBlank()) return "English"
-            val trimmed = isoOrName.trim()
-            ISO_TO_DISPLAY_LANG[trimmed.lowercase()]?.let { return it }
-            if (trimmed.length == 2) {
-                try {
-                    val display = java.util.Locale(trimmed.lowercase()).getDisplayLanguage(java.util.Locale.ENGLISH)
-                    if (!display.isNullOrBlank() && !display.equals(trimmed, ignoreCase = true)) {
-                        return display
-                    }
-                } catch (_: Exception) {}
-            }
-            return trimmed.replaceFirstChar { it.uppercase() }
-        }
-
-        fun getIsoLang(isoOrName: String?): String {
-            if (isoOrName.isNullOrBlank()) return "en"
-            val trimmed = isoOrName.trim().lowercase()
-            if (trimmed.length == 2) return trimmed
-            return when (trimmed) {
-                "tamil", "tam" -> "ta"
-                "telugu", "tel" -> "te"
-                "hindi", "hin" -> "hi"
-                "malayalam", "mal" -> "ml"
-                "kannada", "kan" -> "kn"
-                "japanese", "jpn" -> "ja"
-                "korean", "kor" -> "ko"
-                "spanish", "spa" -> "es"
-                "french", "fra", "fre" -> "fr"
-                "german", "ger", "deu" -> "de"
-                "chinese", "zho", "chi" -> "zh"
-                "bengali", "ben" -> "bn"
-                "marathi", "mar" -> "mr"
-                "punjabi", "pan" -> "pa"
-                "russian", "rus" -> "ru"
-                "portuguese", "por" -> "pt"
-                "turkish", "tur" -> "tr"
-                "arabic", "ara" -> "ar"
-                "english", "eng" -> "en"
-                else -> "en"
-            }
-        }
-
-        @Volatile
-        private var posterWorkerHealthy: Boolean? = null
-
-        suspend fun ensurePosterWorkerChecked(): Boolean {
-            posterWorkerHealthy?.let { return it }
-            val ok = try {
-                val res = app.get(
-                    "$POSTER_WORKER_URL/?tmdb=550&type=movie&format=webp&w=100",
-                    headers = mapOf(
-                        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                        "Accept" to "image/*"
-                    ),
-                    timeout = 3
-                )
-                val ct = (res.headers["Content-Type"] ?: res.headers["content-type"] ?: "").lowercase()
-                res.code in 200..299 && ct.startsWith("image/") && !ct.contains("svg")
-            } catch (_: Exception) {
-                false
-            }
-            posterWorkerHealthy = ok
-            return ok
-        }
+        fun getIsoLang(isoOrName: String?): String =
+            SharedTmdbClient.toIso6391(isoOrName)
 
         fun getPosterUrl(
             tmdbId: Long?,
             fallbackPosterUrl: String?,
             language: String?,
-            isTv: Boolean = false
+            isTv: Boolean = false,
+            title: String? = null,
+            year: Int? = null,
+            genre: String? = null,
+            rating: Double? = null
         ): String? {
-            if (posterWorkerHealthy == true && tmdbId != null && tmdbId > 0) {
-                val langName = getDisplayLanguage(language)
-                val encodedLang = URLEncoder.encode(langName, "UTF-8")
-                val typeParam = if (isTv) "tv" else "movie"
-                return "$POSTER_WORKER_URL/?tmdb=$tmdbId&type=$typeParam&logo=en&text=auto&lang=$encodedLang&top=auto&format=webp"
-            }
-            return fallbackPosterUrl
+            val idInt = tmdbId?.toInt()?.takeIf { it > 0 } ?: return fallbackPosterUrl
+            return OnDevicePosterServer.buildPosterUrl(
+                PosterRequestSpec(
+                    tmdbId = idInt,
+                    isTv = isTv,
+                    queryTitle = title,
+                    year = year,
+                    logoLang = "en",
+                    displayLang = getDisplayLanguage(language).ifBlank { "auto" },
+                    topBadge = "auto",
+                    fallbackPosterUrl = fallbackPosterUrl,
+                    genre = genre,
+                    rating = rating
+                )
+            ) ?: fallbackPosterUrl
         }
     }
 
@@ -143,12 +76,11 @@ class SpecialityStreamProvider : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        ensurePosterWorkerChecked()
         val sep = if (request.data.contains("?")) "&" else "?"
         val url = "$TMDB_BASE_URL/${request.data}${sep}page=$page&api_key=$TMDB_API_KEY"
 
         val response = try {
-            app.get(url, headers = tmdbHeaders)
+            app.get(url, headers = tmdbHeaders, timeout = 8)
         } catch (_: Exception) {
             null
         }
@@ -184,12 +116,11 @@ class SpecialityStreamProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        ensurePosterWorkerChecked()
         val encoded = URLEncoder.encode(query, "UTF-8")
         val url = "$TMDB_BASE_URL/search/multi?query=$encoded&api_key=$TMDB_API_KEY"
 
         val response = try {
-            app.get(url, headers = tmdbHeaders)
+            app.get(url, headers = tmdbHeaders, timeout = 8)
         } catch (_: Exception) {
             return emptyList()
         }
@@ -224,28 +155,52 @@ class SpecialityStreamProvider : MainAPI() {
             else -> TvType.Movie
         }
 
-        val tmdbPoster = item.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-        val poster = getPosterUrl(
-            tmdbId = id,
-            fallbackPosterUrl = tmdbPoster,
-            language = item.originalLanguage,
+        val quick = SharedTmdbClient.seedFromSearchResult(
+            TmdbSearchResult(
+                id = id.toInt(),
+                mediaType = item.mediaType,
+                title = item.title,
+                originalTitle = item.originalTitle,
+                name = item.name,
+                originalName = item.originalName,
+                releaseDate = item.releaseDate,
+                firstAirDate = item.firstAirDate,
+                posterPath = item.posterPath,
+                backdropPath = item.backdropPath,
+                overview = item.overview,
+                originalLanguage = item.originalLanguage,
+                voteAverage = item.voteAverage,
+                genreIds = item.genreIds
+            ),
             isTv = isTv
+        )
+
+        val tmdbPoster = item.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+        val poster = OnDevicePosterServer.buildFastCardPoster(
+            title = title,
+            year = quick?.year,
+            isTv = isTv,
+            logoLang = "en",
+            displayLang = "auto",
+            scrapedPosterUrl = tmdbPoster,
+            tmdbQuick = quick
         )
         val targetUrl = "$mainUrl/${if (isTv) "tv" else "movie"}/$id"
 
         return if (isTv) {
             newTvSeriesSearchResponse(title, targetUrl, type) {
                 this.posterUrl = poster
+                this.year = quick?.year
             }
         } else {
             newMovieSearchResponse(title, targetUrl, type) {
                 this.posterUrl = poster
+                this.year = quick?.year
             }
         }
     }
 
     override suspend fun load(url: String): LoadResponse? {
-        ensurePosterWorkerChecked()
         val isTv = url.contains("/tv/")
         val tmdbId = url.removeSuffix("/").substringAfterLast("/").toLongOrNull() ?: return null
 
@@ -257,56 +212,41 @@ class SpecialityStreamProvider : MainAPI() {
     }
 
     private suspend fun loadMovie(tmdbId: Long, pageUrl: String): LoadResponse? {
-        val url = "$TMDB_BASE_URL/movie/$tmdbId?append_to_response=credits,recommendations,videos,external_ids&api_key=$TMDB_API_KEY"
-        val response = try {
-            app.get(url, headers = tmdbHeaders)
-        } catch (_: Exception) {
-            return null
-        }
+        val detail = SharedTmdbClient.getFullDetailBlocking(tmdbId.toInt(), isTv = false)
+            ?: return null
 
-        if (response.code !in 200..299) return null
-
-        val detail = try {
-            parseJson<TmdbMovieDetail>(response.text)
-        } catch (_: Exception) {
-            return null
-        }
-
-        val title = detail.title ?: detail.originalTitle ?: "Movie"
-        val tmdbPoster = detail.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+        val title = detail.resolvedTitle().ifBlank { "Movie" }
+        val tmdbPoster = detail.directPosterUrl("w500")
         val poster = getPosterUrl(
             tmdbId = tmdbId,
             fallbackPosterUrl = tmdbPoster,
             language = detail.originalLanguage,
-            isTv = false
+            isTv = false,
+            title = title,
+            year = detail.resolvedYear(),
+            genre = detail.genres?.firstOrNull()?.name,
+            rating = detail.voteAverage
         )
-        val backdrop = detail.backdropPath?.let { "https://image.tmdb.org/t/p/original$it" } ?: tmdbPoster
+        val backdrop = detail.backdropUrl("original") ?: tmdbPoster
+        val logo = detail.logoUrl("en")
         val plot = detail.overview
-        val year = detail.releaseDate?.take(4)?.toIntOrNull()
-        val runtime = detail.runtime
-        val rating = detail.voteAverage?.times(1000)?.toInt()
+        val year = detail.resolvedYear()
+        val runtime = detail.resolvedRuntime()
         val tags = detail.genres?.mapNotNull { it.name } ?: emptyList()
-        val imdbId = detail.externalIds?.imdbId ?: detail.imdbId
+        val imdbId = detail.resolvedImdbId()
 
-        val actors = detail.credits?.cast?.take(15)?.mapNotNull { cast ->
-            cast.name?.let { actorName ->
-                ActorData(
-                    Actor(actorName, cast.profilePath?.let { "https://image.tmdb.org/t/p/w185$it" }),
-                    roleString = cast.character
-                )
-            }
-        } ?: emptyList()
+        val actors = SharedTmdbClient.toActors(detail)
 
-        val recs = detail.recommendations?.results?.mapNotNull { toSearchResponse(it, false) } ?: emptyList()
-        val trailers = detail.videos?.results?.filter {
-            it.site.equals("YouTube", ignoreCase = true) && !it.key.isNullOrBlank()
-        }?.map { video ->
+        val recs = SharedTmdbClient.toRecommendations(detail, this, isTv = false) { r ->
+            "$mainUrl/movie/${r.id}"
+        }
+        val trailers = SharedTmdbClient.toTrailerUrls(detail).map { u ->
             TrailerData(
-                extractorUrl = "https://www.youtube.com/watch?v=${video.key}",
+                extractorUrl = u,
                 referer = "https://www.youtube.com/",
                 raw = false
             )
-        } ?: emptyList()
+        }
 
         val passData = StreamPassData(
             isMovie = true,
@@ -316,9 +256,13 @@ class SpecialityStreamProvider : MainAPI() {
             year = year
         )
 
+        val syncMap = mutableMapOf("tmdb" to tmdbId.toString())
+        if (!imdbId.isNullOrBlank()) syncMap["imdb"] = imdbId
+
         return newMovieLoadResponse(title, pageUrl, TvType.Movie, passData.toJson()) {
             this.posterUrl = poster
             this.backgroundPosterUrl = backdrop
+            this.logoUrl = logo
             this.plot = plot
             this.year = year
             this.duration = runtime
@@ -326,6 +270,7 @@ class SpecialityStreamProvider : MainAPI() {
             this.actors = actors
             this.recommendations = recs
             this.trailers = trailers.toMutableList()
+            this.syncData = syncMap
             detail.voteAverage?.let {
                 if (it > 0.0) this.score = Score.from10(it)
             }
@@ -333,111 +278,94 @@ class SpecialityStreamProvider : MainAPI() {
     }
 
     private suspend fun loadTv(tmdbId: Long, pageUrl: String): LoadResponse? {
-        val url = "$TMDB_BASE_URL/tv/$tmdbId?append_to_response=credits,recommendations,videos,external_ids&api_key=$TMDB_API_KEY"
-        val response = try {
-            app.get(url, headers = tmdbHeaders)
-        } catch (_: Exception) {
-            return null
-        }
+        val detail = SharedTmdbClient.getFullDetailBlocking(tmdbId.toInt(), isTv = true)
+            ?: return null
 
-        if (response.code !in 200..299) return null
-
-        val detail = try {
-            parseJson<TmdbTvDetail>(response.text)
-        } catch (_: Exception) {
-            return null
-        }
-
-        val title = detail.name ?: detail.originalName ?: "TV Series"
-        val tmdbPoster = detail.posterPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+        val title = detail.resolvedTitle().ifBlank { "TV Series" }
+        val tmdbPoster = detail.directPosterUrl("w500")
         val poster = getPosterUrl(
             tmdbId = tmdbId,
             fallbackPosterUrl = tmdbPoster,
             language = detail.originalLanguage,
-            isTv = true
+            isTv = true,
+            title = title,
+            year = detail.resolvedYear(),
+            genre = detail.genres?.firstOrNull()?.name,
+            rating = detail.voteAverage
         )
-        val backdrop = detail.backdropPath?.let { "https://image.tmdb.org/t/p/original$it" } ?: tmdbPoster
+        val backdrop = detail.backdropUrl("original") ?: tmdbPoster
+        val logo = detail.logoUrl("en")
         val plot = detail.overview
-        val year = detail.firstAirDate?.take(4)?.toIntOrNull()
+        val year = detail.resolvedYear()
         val tags = detail.genres?.mapNotNull { it.name } ?: emptyList()
-        val imdbId = detail.externalIds?.imdbId
+        val imdbId = detail.resolvedImdbId()
 
-        val actors = detail.credits?.cast?.take(15)?.mapNotNull { cast ->
-            cast.name?.let { actorName ->
-                ActorData(
-                    Actor(actorName, cast.profilePath?.let { "https://image.tmdb.org/t/p/w185$it" }),
-                    roleString = cast.character
-                )
-            }
-        } ?: emptyList()
-
-        val recs = detail.recommendations?.results?.mapNotNull { toSearchResponse(it, true) } ?: emptyList()
-        val trailers = detail.videos?.results?.filter {
-            it.site.equals("YouTube", ignoreCase = true) && !it.key.isNullOrBlank()
-        }?.map { video ->
+        val actors = SharedTmdbClient.toActors(detail)
+        val recs = SharedTmdbClient.toRecommendations(detail, this, isTv = true) { r ->
+            "$mainUrl/tv/${r.id}"
+        }
+        val trailers = SharedTmdbClient.toTrailerUrls(detail).map { u ->
             TrailerData(
-                extractorUrl = "https://www.youtube.com/watch?v=${video.key}",
+                extractorUrl = u,
                 referer = "https://www.youtube.com/",
                 raw = false
             )
-        } ?: emptyList()
+        }
 
-        val episodes = mutableListOf<Episode>()
         val seasons = detail.seasons?.filter { (it.seasonNumber ?: -1) > 0 } ?: emptyList()
-
-        for (season in seasons) {
-            val sNum = season.seasonNumber ?: continue
+        val episodes = seasons.amap { season ->
+            val sNum = season.seasonNumber ?: return@amap emptyList()
             val seasonUrl = "$TMDB_BASE_URL/tv/$tmdbId/season/$sNum?api_key=$TMDB_API_KEY"
             val sRes = try {
-                app.get(seasonUrl, headers = tmdbHeaders)
+                app.get(seasonUrl, headers = tmdbHeaders, timeout = 10)
             } catch (_: Exception) {
                 null
             }
+            if (sRes == null || sRes.code !in 200..299) return@amap emptyList()
+            val sDetail = try {
+                parseJson<TmdbSeasonDetail>(sRes.text)
+            } catch (_: Exception) {
+                null
+            } ?: return@amap emptyList()
 
-            if (sRes != null && sRes.code in 200..299) {
-                val sDetail = try {
-                    parseJson<TmdbSeasonDetail>(sRes.text)
-                } catch (_: Exception) {
-                    null
+            sDetail.episodes?.mapNotNull { ep ->
+                val epNum = ep.episodeNumber ?: return@mapNotNull null
+                val epPassData = StreamPassData(
+                    isMovie = false,
+                    tmdbId = tmdbId,
+                    imdbId = imdbId,
+                    season = sNum,
+                    episode = epNum,
+                    title = title,
+                    year = year
+                )
+                newEpisode(epPassData.toJson()) {
+                    this.name = ep.name
+                    this.season = sNum
+                    this.episode = epNum
+                    this.posterUrl = ep.stillPath?.let { "https://image.tmdb.org/t/p/w500$it" }
+                    this.description = ep.overview
                 }
-
-                sDetail?.episodes?.forEach { ep ->
-                    val epNum = ep.episodeNumber ?: return@forEach
-                    val epPassData = StreamPassData(
-                        isMovie = false,
-                        tmdbId = tmdbId,
-                        imdbId = imdbId,
-                        season = sNum,
-                        episode = epNum,
-                        title = title,
-                        year = year
-                    )
-
-                    episodes.add(
-                        newEpisode(epPassData.toJson()) {
-                            this.name = ep.name
-                            this.season = sNum
-                            this.episode = epNum
-                            this.posterUrl = ep.stillPath?.let { "https://image.tmdb.org/t/p/w500$it" }
-                            this.description = ep.overview
-                        }
-                    )
-                }
-            }
-        }
+            } ?: emptyList()
+        }.flatten().sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
 
         val isAnime = tags.contains("Animation")
         val tvType = if (isAnime) TvType.Anime else TvType.TvSeries
 
+        val syncMap = mutableMapOf("tmdb" to tmdbId.toString())
+        if (!imdbId.isNullOrBlank()) syncMap["imdb"] = imdbId
+
         return newTvSeriesLoadResponse(title, pageUrl, tvType, episodes) {
             this.posterUrl = poster
             this.backgroundPosterUrl = backdrop
+            this.logoUrl = logo
             this.plot = plot
             this.year = year
             this.tags = tags
             this.actors = actors
             this.recommendations = recs
             this.trailers = trailers.toMutableList()
+            this.syncData = syncMap
             detail.voteAverage?.let {
                 if (it > 0.0) this.score = Score.from10(it)
             }

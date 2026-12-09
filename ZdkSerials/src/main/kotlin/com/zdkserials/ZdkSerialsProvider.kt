@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import org.jsoup.Jsoup
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 class ZdkSerialsProvider : MainAPI() {
     override var name = "ZDK Serials"
@@ -51,28 +52,49 @@ class ZdkSerialsProvider : MainAPI() {
         MainPageData(name = "Sun Surya Malayalam", data = "channel:sunnxt-surya-tv-malayalam", horizontalImages = true)
     )
 
+    companion object {
+        private const val WP_FIELDS = "id,link,title,_links,_embedded"
+        private const val CACHE_TTL_MS = 5L * 60L * 1000L
+        private const val SHOW_CACHE_TTL_MS = 10L * 60L * 1000L
+        private val responseCache = ConcurrentHashMap<String, Pair<Long, String>>()
+        private val showEpisodesCache = ConcurrentHashMap<String, Pair<Long, List<Episode>>>()
+    }
+
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Referer" to "$mainUrl/"
     )
+
+    private suspend fun cachedGetText(url: String, timeoutSec: Long = 10): String? {
+        val now = System.currentTimeMillis()
+        val cached = responseCache[url]
+        if (cached != null && now - cached.first < CACHE_TTL_MS) return cached.second
+        val res = try {
+            app.get(url, headers = defaultHeaders, timeout = timeoutSec)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (res.code !in 200..299) return null
+        val txt = res.text
+        if (txt.isNotBlank()) responseCache[url] = now to txt
+        return txt
+    }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val reqData = request.data
 
         // 1. TOP ROW ONLY: Recent Episodes (playable movies with direct playback, like TamilDhool)
         if (reqData == "recent_episodes") {
-            val endpoint = "$mainUrl/wp-json/wp/v2/ps_episode?per_page=40&page=$page&_embed=1"
-            val response = try {
-                app.get(endpoint, headers = defaultHeaders)
-            } catch (_: Exception) {
+            val endpoint = "$mainUrl/wp-json/wp/v2/ps_episode?per_page=25&page=$page&_embed=wp:featuredmedia&_fields=$WP_FIELDS"
+            val jsonText = cachedGetText(endpoint, timeoutSec = 10)
+            if (jsonText.isNullOrBlank()) {
                 return newHomePageResponse(
                     listOf(HomePageList(request.name, emptyList(), isHorizontalImages = true)),
                     hasNext = false
                 )
             }
 
-            val totalPages = response.headers["X-WP-TotalPages"]?.toIntOrNull()
-            val eps = try { parseJson<List<WpEpisode>>(response.text) } catch (_: Exception) { emptyList() }
+            val eps = try { parseJson<List<WpEpisode>>(jsonText) } catch (_: Exception) { emptyList() }
 
             val items = eps.mapNotNull { ep ->
                 val link = ep.link ?: return@mapNotNull null
@@ -83,11 +105,7 @@ class ZdkSerialsProvider : MainAPI() {
                 }
             }
 
-            val hasNext = when {
-                totalPages != null -> page < totalPages
-                eps.size >= 40 -> true
-                else -> false
-            }
+            val hasNext = eps.size >= 25
 
             return newHomePageResponse(
                 listOf(HomePageList(request.name, items, isHorizontalImages = true)),
@@ -108,23 +126,25 @@ class ZdkSerialsProvider : MainAPI() {
             }
 
             val items = try {
-                val doc = app.get(channelUrl, headers = defaultHeaders).document
-                doc.select("a.zdk-card, .zdk-card").mapNotNull { card ->
-                    val link = if (card.tagName() == "a") card.attr("abs:href") else card.selectFirst("a")?.attr("abs:href")
-                    if (link.isNullOrBlank()) return@mapNotNull null
+                val html = cachedGetText(channelUrl, timeoutSec = 10) ?: ""
+                if (html.isBlank()) emptyList() else {
+                    val doc = Jsoup.parse(html, channelUrl)
+                    doc.select("a.zdk-card, .zdk-card").mapNotNull { card ->
+                        val link = if (card.tagName() == "a") card.attr("abs:href") else card.selectFirst("a")?.attr("abs:href")
+                        if (link.isNullOrBlank()) return@mapNotNull null
 
-                    val showTitle = card.selectFirst(".zdk-ttl")?.text()?.trim()
-                        ?: card.selectFirst("h3")?.text()?.trim()
-                        ?: card.text().trim()
+                        val showTitle = card.selectFirst(".zdk-ttl")?.text()?.trim()
+                            ?: card.selectFirst("h3")?.text()?.trim()
+                            ?: card.text().trim()
 
-                    val poster = card.selectFirst("img")?.attr("abs:src")
-                        ?: card.selectFirst("img")?.attr("src")
+                        val poster = card.selectFirst("img")?.attr("abs:src")
+                            ?: card.selectFirst("img")?.attr("src")
 
-                    // Individual show represented as TvSeries
-                    newTvSeriesSearchResponse(showTitle, link, TvType.TvSeries) {
-                        this.posterUrl = poster
-                    }
-                }.distinctBy { it.url }
+                        newTvSeriesSearchResponse(showTitle, link, TvType.TvSeries) {
+                            this.posterUrl = poster
+                        }
+                    }.distinctBy { it.url }
+                }
             } catch (_: Exception) {
                 emptyList()
             }
@@ -143,74 +163,68 @@ class ZdkSerialsProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val results = mutableListOf<SearchResponse>()
 
-        // 1. Search Shows via REST API (returns clean show series blocks)
-        try {
-            val showUrl = "$mainUrl/wp-json/wp/v2/ps_tvshow?search=$encoded&per_page=20&_embed=1"
-            val showRes = app.get(showUrl, headers = defaultHeaders)
-            if (showRes.code in 200..299) {
-                val shows = parseJson<List<WpShow>>(showRes.text)
-                shows.forEach { s ->
-                    val link = s.link ?: return@forEach
-                    results.add(
+        // Run ps_tvshow and ps_episode searches concurrently
+        val restResults = listOf("ps_tvshow", "ps_episode").amap { postType ->
+            try {
+                val url = "$mainUrl/wp-json/wp/v2/$postType?search=$encoded&per_page=20&_embed=wp:featuredmedia&_fields=$WP_FIELDS"
+                val res = app.get(url, headers = defaultHeaders, timeout = 8)
+                if (res.code !in 200..299) return@amap emptyList()
+                if (postType == "ps_tvshow") {
+                    parseJson<List<WpShow>>(res.text).mapNotNull { s ->
+                        val link = s.link ?: return@mapNotNull null
                         newTvSeriesSearchResponse(s.cleanTitle, link, TvType.TvSeries) {
                             this.posterUrl = s.posterUrl
                         }
-                    )
-                }
-            }
-        } catch (_: Exception) {}
-
-        // 2. Search Episodes via REST API (represented as standalone playable episodes)
-        try {
-            val epUrl = "$mainUrl/wp-json/wp/v2/ps_episode?search=$encoded&per_page=20&_embed=1"
-            val epRes = app.get(epUrl, headers = defaultHeaders)
-            if (epRes.code in 200..299) {
-                val eps = parseJson<List<WpEpisode>>(epRes.text)
-                eps.forEach { ep ->
-                    val link = ep.link ?: return@forEach
-                    results.add(
+                    }
+                } else {
+                    parseJson<List<WpEpisode>>(res.text).mapNotNull { ep ->
+                        val link = ep.link ?: return@mapNotNull null
                         newMovieSearchResponse(ep.cleanTitle, link, TvType.Movie) {
                             this.posterUrl = ep.posterUrl
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }.flatten()
+
+        if (restResults.isNotEmpty()) {
+            return restResults.distinctBy { it.url }
+        }
+
+        // Fallback: Search website HTML if API results were empty
+        val htmlResults = mutableListOf<SearchResponse>()
+        try {
+            val searchHtml = app.get("$mainUrl/?s=$encoded", headers = defaultHeaders, timeout = 8).document
+            searchHtml.select("a.zdk-card, .zdk-card").forEach { card ->
+                val link = if (card.tagName() == "a") card.attr("abs:href") else card.selectFirst("a")?.attr("abs:href")
+                if (link.isNullOrBlank()) return@forEach
+                val cardTitle = card.selectFirst(".zdk-ttl")?.text()?.trim()
+                    ?: card.selectFirst("h3")?.text()?.trim()
+                    ?: card.text().trim()
+                val poster = card.selectFirst("img")?.attr("abs:src")
+                    ?: card.selectFirst("img")?.attr("src")
+
+                val isShow = link.contains("/show/") && !link.contains("/watch/")
+                if (isShow) {
+                    htmlResults.add(
+                        newTvSeriesSearchResponse(cardTitle, link, TvType.TvSeries) {
+                            this.posterUrl = poster
+                        }
+                    )
+                } else {
+                    htmlResults.add(
+                        newMovieSearchResponse(cardTitle, link, TvType.Movie) {
+                            this.posterUrl = poster
                         }
                     )
                 }
             }
         } catch (_: Exception) {}
 
-        // 3. Fallback: Search website HTML if API results were sparse
-        if (results.isEmpty()) {
-            try {
-                val searchHtml = app.get("$mainUrl/?s=$encoded", headers = defaultHeaders).document
-                searchHtml.select("a.zdk-card, .zdk-card").forEach { card ->
-                    val link = if (card.tagName() == "a") card.attr("abs:href") else card.selectFirst("a")?.attr("abs:href")
-                    if (link.isNullOrBlank()) return@forEach
-                    val cardTitle = card.selectFirst(".zdk-ttl")?.text()?.trim()
-                        ?: card.selectFirst("h3")?.text()?.trim()
-                        ?: card.text().trim()
-                    val poster = card.selectFirst("img")?.attr("abs:src")
-                        ?: card.selectFirst("img")?.attr("src")
-
-                    val isShow = link.contains("/show/") && !link.contains("/watch/")
-                    if (isShow) {
-                        results.add(
-                            newTvSeriesSearchResponse(cardTitle, link, TvType.TvSeries) {
-                                this.posterUrl = poster
-                            }
-                        )
-                    } else {
-                        results.add(
-                            newMovieSearchResponse(cardTitle, link, TvType.Movie) {
-                                this.posterUrl = poster
-                            }
-                        )
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-
-        return results.distinctBy { it.url }
+        return htmlResults.distinctBy { it.url }
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
@@ -260,7 +274,7 @@ class ZdkSerialsProvider : MainAPI() {
 
     private suspend fun loadShow(url: String): LoadResponse {
         val cleanUrl = if (url.endsWith("/")) url else "$url/"
-        val doc = app.get(cleanUrl, headers = defaultHeaders).document
+        val doc = app.get(cleanUrl, headers = defaultHeaders, timeout = 10).document
 
         val title = doc.selectFirst("h1")?.text()?.trim() ?: "Show"
         val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
@@ -269,43 +283,89 @@ class ZdkSerialsProvider : MainAPI() {
         val plot = doc.selectFirst("meta[property=og:description]")?.attr("content")
 
         val showSlug = cleanUrl.trimEnd('/').substringAfterLast('/')
-        val episodes = mutableListOf<Episode>()
+        val now = System.currentTimeMillis()
+        val cachedEps = showEpisodesCache[showSlug]
+        val episodes = if (cachedEps != null && now - cachedEps.first < SHOW_CACHE_TTL_MS) {
+            cachedEps.second.toMutableList()
+        } else {
+            val collected = mutableListOf<Episode>()
+            doc.select("a.zdk-ep").forEach { a ->
+                parseEpisodeLink(a, poster)?.let { collected.add(it) }
+            }
 
-        // 1. Parse any episodes already embedded in initial HTML
-        doc.select("a.zdk-ep").forEach { a ->
-            parseEpisodeLink(a, poster)?.let { episodes.add(it) }
-        }
-
-        // 2. Fetch all episodes using zdk_load_more WITHOUT specifying season.
-        // Indian serials do not have true seasons. Querying without season retrieves
-        // all available episodes in chronological descending order and prevents wrong episode counts.
-        val ajaxHeaders = defaultHeaders + mapOf("X-Requested-With" to "XMLHttpRequest")
-        var offset = 0
-        while (offset < 1000) { // Safety cap
+            // Probe offset 0 first, then fetch remaining pages in parallel batches of 4
+            val ajaxHeaders = defaultHeaders + mapOf("X-Requested-With" to "XMLHttpRequest")
+            var offset = 0
+            var pageStep = 40
+            var hasMore = false
             try {
-                val formData = mapOf(
+                val form0 = mapOf(
                     "action" to "zdk_load_more",
-                    "offset" to offset.toString(),
+                    "offset" to "0",
                     "show" to showSlug,
                     "order" to "desc"
                 )
-                val resText = app.post("$mainUrl/wp-admin/admin-ajax.php", headers = ajaxHeaders, data = formData).text
-                val res = parseJson<ZdkLoadMoreResponse>(resText)
-                var batchAdded = 0
-                if (!res.html.isNullOrBlank()) {
-                    val epDoc = Jsoup.parse(res.html, mainUrl)
-                    epDoc.select("a.zdk-ep").forEach { a ->
+                val txt0 = app.post("$mainUrl/wp-admin/admin-ajax.php", headers = ajaxHeaders, data = form0, timeout = 8).text
+                val res0 = parseJson<ZdkLoadMoreResponse>(txt0)
+                var added0 = 0
+                if (!res0.html.isNullOrBlank()) {
+                    Jsoup.parse(res0.html, mainUrl).select("a.zdk-ep").forEach { a ->
                         parseEpisodeLink(a, poster)?.let {
-                            episodes.add(it)
-                            batchAdded++
+                            collected.add(it)
+                            added0++
                         }
                     }
                 }
-                if (res.more != true || batchAdded == 0) break
-                offset += (res.count ?: batchAdded)
+                pageStep = (res0.count ?: added0).coerceAtLeast(20)
+                offset = pageStep
+                hasMore = res0.more == true && added0 > 0
             } catch (_: Exception) {
-                break
+                hasMore = false
             }
+
+            while (hasMore && offset < 1000) {
+                val offsets = (0 until 4).map { offset + it * pageStep }.filter { it < 1000 }
+                if (offsets.isEmpty()) break
+                val batchResults = offsets.amap { off ->
+                    try {
+                        val formData = mapOf(
+                            "action" to "zdk_load_more",
+                            "offset" to off.toString(),
+                            "show" to showSlug,
+                            "order" to "desc"
+                        )
+                        val resText = app.post("$mainUrl/wp-admin/admin-ajax.php", headers = ajaxHeaders, data = formData, timeout = 8).text
+                        off to parseJson<ZdkLoadMoreResponse>(resText)
+                    } catch (_: Exception) {
+                        off to null
+                    }
+                }.sortedBy { it.first }
+
+                var stopAfterBatch = false
+                for ((_, res) in batchResults) {
+                    if (res == null || res.html.isNullOrBlank()) {
+                        stopAfterBatch = true
+                        continue
+                    }
+                    var added = 0
+                    Jsoup.parse(res.html, mainUrl).select("a.zdk-ep").forEach { a ->
+                        parseEpisodeLink(a, poster)?.let {
+                            collected.add(it)
+                            added++
+                        }
+                    }
+                    if (res.more != true || added == 0) {
+                        stopAfterBatch = true
+                    }
+                }
+                if (stopAfterBatch) break
+                offset += offsets.size * pageStep
+            }
+
+            if (collected.isNotEmpty()) {
+                showEpisodesCache[showSlug] = now to collected.distinctBy { it.data }
+            }
+            collected
         }
 
         // Deduplicate episodes by watch URL

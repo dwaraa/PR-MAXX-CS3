@@ -1,4 +1,4 @@
-version = 7
+version = 8
 
 cloudstream {
     description = "Speciality stream powered by TMDB metadata with VidLink.pro, VidStuck.cc (multi-server & multi-audio), VidPrime, VidSrc.buzz, and Videm.buzz"

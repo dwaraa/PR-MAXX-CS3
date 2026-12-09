@@ -9,6 +9,9 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.maxx.debrid.DebridManager
 import com.maxx.debrid.TorrentSource
+import com.maxx.tmdb.OnDevicePosterServer
+import com.maxx.tmdb.PosterRequestSpec
+import com.maxx.tmdb.SharedTmdbClient
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -76,7 +79,6 @@ class TamilMVProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        TmdbHelper.ensurePosterWorkerChecked()
         val targetUrl = if (request.data.isBlank()) {
             if (page > 1) {
                 return newHomePageResponse(
@@ -95,7 +97,7 @@ class TamilMVProvider : MainAPI() {
         }
 
         val res = try {
-            app.get(targetUrl, headers = DEFAULT_HEADERS)
+            app.get(targetUrl, headers = DEFAULT_HEADERS, timeout = 12)
         } catch (_: Exception) {
             null
         }
@@ -148,9 +150,9 @@ class TamilMVProvider : MainAPI() {
             }
         }
 
-        val homeItems = topicLinks.amap { (title, href) ->
+        val homeItems = topicLinks.mapNotNull { (title, href) ->
             toSearchResponse(title, href, defaultCategory = request.name)
-        }.filterNotNull()
+        }
 
         val hasNext = if (request.data.isBlank()) {
             false
@@ -165,12 +167,11 @@ class TamilMVProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        TmdbHelper.ensurePosterWorkerChecked()
         val encoded = URLEncoder.encode(query, "UTF-8")
         val searchUrl = "$currentDomain/index.php?/search/&q=$encoded&type=forums_topic"
 
         val res = try {
-            app.get(searchUrl, headers = DEFAULT_HEADERS)
+            app.get(searchUrl, headers = DEFAULT_HEADERS, timeout = 12)
         } catch (_: Exception) {
             return emptyList()
         }
@@ -202,9 +203,9 @@ class TamilMVProvider : MainAPI() {
             }
         }
 
-        return topicLinks.amap { (title, href) ->
+        return topicLinks.mapNotNull { (title, href) ->
             toSearchResponse(title, href)
-        }.filterNotNull()
+        }
     }
 
     private fun isValidTopicTitle(title: String): Boolean {
@@ -300,7 +301,7 @@ class TamilMVProvider : MainAPI() {
 
     private fun getPrimaryIsoLang(languages: String): String {
         val first = languages.split("+").firstOrNull()?.trim() ?: languages
-        return TmdbHelper.toIso6391(first)
+        return SharedTmdbClient.toIso6391(first)
     }
 
     private fun parseTitleAndYear(rawTitle: String): Pair<String, Int?> {
@@ -314,8 +315,10 @@ class TamilMVProvider : MainAPI() {
             .replace(Regex("""(?i)\b(?:TRUE|WEB-DL|WEBDL|HDRip|PreDVD|DVDScr|CAM|TC|BluRay|HDTV)\b.*"""), "")
             .trimEnd('-', ':', ' ', '|', '[', '(')
 
-        if (clean.isBlank()) {
-            clean = TmdbHelper.cleanTitle(rawTitle)
+        clean = if (clean.isBlank()) {
+            SharedTmdbClient.cleanTitle(rawTitle)
+        } else {
+            SharedTmdbClient.cleanTitle(clean)
         }
 
         return clean to extractedYear
@@ -326,7 +329,7 @@ class TamilMVProvider : MainAPI() {
         return lower.contains(Regex("""\b(s\d+|ep\s*\(?[\d\-]+\)?|season|episode|web-series|tv-shows)\b"""))
     }
 
-    private suspend fun toSearchResponse(
+    private fun toSearchResponse(
         rawTitle: String,
         href: String,
         defaultCategory: String? = null
@@ -339,38 +342,32 @@ class TamilMVProvider : MainAPI() {
         val isTv = isTvSeries(rawTitle, href)
         val quality = parseQuality(rawTitle)
 
-        val tmdb = try {
-            TmdbHelper.getMetadata(cleanTitle, year, isoLang, isTv)
-        } catch (_: Exception) {
-            null
-        }
-
-        val displayTitle = tmdb?.getResolvedTitle() ?: cleanTitle
-        val resolvedYear = tmdb?.getYear() ?: year
-        var posterCandidate = tmdb?.getPosterUrl(isoLang)
-        if (posterCandidate.isNullOrBlank()) {
-            posterCandidate = fetchTopicPoster(href)
-        }
-        val finalPoster = TmdbHelper.getPosterWithLanguage(tmdb?.id, posterCandidate, languages, isTv) ?: posterCandidate
+        // Instant zero-blocking poster URL; OnDevicePosterServer resolves TMDB + composites lazily per visible card
+        val finalPoster = OnDevicePosterServer.buildFastCardPoster(
+            title = cleanTitle,
+            year = year,
+            isTv = isTv,
+            logoLang = isoLang,
+            displayLang = languages
+        )
 
         return if (isTv) {
-            newTvSeriesSearchResponse(displayTitle, href, TvType.TvSeries) {
+            newTvSeriesSearchResponse(cleanTitle, href, TvType.TvSeries) {
                 this.posterUrl = finalPoster
-                this.year = resolvedYear
+                this.year = year
                 this.quality = quality
             }
         } else {
-            newMovieSearchResponse(displayTitle, href, TvType.Movie) {
+            newMovieSearchResponse(cleanTitle, href, TvType.Movie) {
                 this.posterUrl = finalPoster
-                this.year = resolvedYear
+                this.year = year
                 this.quality = quality
             }
         }
     }
 
     override suspend fun load(url: String): LoadResponse {
-        TmdbHelper.ensurePosterWorkerChecked()
-        val res = app.get(url, headers = DEFAULT_HEADERS)
+        val res = app.get(url, headers = DEFAULT_HEADERS, timeout = 12)
         updateDomain(res.url)
         val doc = res.document
 
@@ -386,26 +383,39 @@ class TamilMVProvider : MainAPI() {
         // Extract scraped poster image from first post
         val scrapedPoster = extractPosterFromPost(commentWrap)
 
-        // Query TMDB metadata
+        // Query shared TMDB cache/client once for rich detail page metadata
         val tmdb = try {
-            TmdbHelper.getMetadata(cleanTitle, parsedYear, isoLang, isTv)
+            SharedTmdbClient.resolveDetailBlocking(cleanTitle, parsedYear, isoLang, isTv)
         } catch (_: Exception) {
             null
         }
 
-        val baseTitle = tmdb?.getResolvedTitle() ?: cleanTitle
+        val baseTitle = tmdb?.resolvedTitle()?.ifBlank { null } ?: cleanTitle
         val finalTitle = if (baseTitle.contains(languages, ignoreCase = true)) {
             baseTitle
         } else {
             "$baseTitle ($languages)"
         }
 
-        val posterCandidate = tmdb?.getPosterUrl(isoLang) ?: scrapedPoster
-        val finalPoster = TmdbHelper.getPosterWithLanguage(tmdb?.id, posterCandidate, languages, isTv) ?: posterCandidate ?: scrapedPoster
-        val finalBackdrop = tmdb?.getBackdropUrl() ?: scrapedPoster
-        val finalLogo = tmdb?.getLogoUrl(isoLang)
+        val tmdbPoster = tmdb?.directPosterUrl("w500")
+        val finalPoster = OnDevicePosterServer.buildPosterUrl(
+            PosterRequestSpec(
+                tmdbId = tmdb?.id,
+                isTv = isTv,
+                queryTitle = if (tmdb == null) cleanTitle else null,
+                year = tmdb?.resolvedYear() ?: parsedYear,
+                logoLang = isoLang,
+                displayLang = languages,
+                fallbackPosterUrl = tmdbPoster ?: scrapedPoster,
+                posterPath = tmdb?.posterPath,
+                genre = tmdb?.genres?.firstOrNull()?.name,
+                rating = tmdb?.voteAverage
+            )
+        ) ?: tmdbPoster ?: scrapedPoster
+        val finalBackdrop = tmdb?.backdropUrl() ?: scrapedPoster
+        val finalLogo = tmdb?.logoUrl(isoLang)
         val basePlot = tmdb?.overview?.ifBlank { null }
-        val finalYear = tmdb?.getYear() ?: parsedYear
+        val finalYear = tmdb?.resolvedYear() ?: parsedYear
 
         val finalPlot = buildString {
             append("Language: $languages • Year: ${finalYear ?: "N/A"}")
@@ -416,14 +426,22 @@ class TamilMVProvider : MainAPI() {
         }
 
         val finalTags = tmdb?.genres?.mapNotNull { it.name }?.ifEmpty { null }
-        val finalActors = tmdb?.let { TmdbHelper.toActors(it) }?.ifEmpty { null }
-        val finalTrailers = tmdb?.let { TmdbHelper.toTrailers(it) }?.toMutableList() ?: mutableListOf()
-        val finalRecs = tmdb?.let { TmdbHelper.toRecommendations(it, this) } ?: emptyList()
+        val finalActors = tmdb?.let { SharedTmdbClient.toActors(it) }?.ifEmpty { null }
+        val finalTrailers = tmdb?.let {
+            SharedTmdbClient.toTrailerUrls(it).map { u ->
+                TrailerData(extractorUrl = u, referer = "https://www.youtube.com/", raw = false)
+            }.toMutableList()
+        } ?: mutableListOf()
+        val finalRecs = tmdb?.let { detail ->
+            SharedTmdbClient.toRecommendations(detail, this, isTv) { r ->
+                "$currentDomain/index.php?/search/&q=${URLEncoder.encode(r.resolvedTitle(), "UTF-8")}&type=forums_topic"
+            }
+        } ?: emptyList()
 
         val syncMap = mutableMapOf<String, String>()
-        if (tmdb != null) {
+        if (tmdb?.id != null) {
             syncMap["tmdb"] = tmdb.id.toString()
-            val imdb = tmdb.getResolvedImdbId()
+            val imdb = tmdb.resolvedImdbId()
             if (!imdb.isNullOrBlank()) {
                 syncMap["imdb"] = imdb
             }
@@ -458,8 +476,9 @@ class TamilMVProvider : MainAPI() {
                 this.trailers = finalTrailers
                 this.recommendations = finalRecs
                 this.syncData = syncMap
-                if (tmdb?.runtime != null && tmdb.runtime > 0) {
-                    this.duration = tmdb.runtime
+                val rt = tmdb?.resolvedRuntime()
+                if (rt != null && rt > 0) {
+                    this.duration = rt
                 }
                 if (tmdb?.voteAverage != null && tmdb.voteAverage > 0.0) {
                     this.score = Score.from10(tmdb.voteAverage)
@@ -606,7 +625,7 @@ class TamilMVProvider : MainAPI() {
         val endEp = params["endEp"]?.toIntOrNull() ?: startEp
 
         val res = try {
-            app.get(topicUrl, headers = DEFAULT_HEADERS)
+            app.get(topicUrl, headers = DEFAULT_HEADERS, timeout = 12)
         } catch (_: Exception) {
             return false
         }
@@ -769,7 +788,43 @@ class TamilMVProvider : MainAPI() {
         }
 
         val torrentSources = mutableListOf<TorrentSource>()
-        val torrentFilesCache = mutableMapOf<String, List<String>>()
+        val torrentFilesCache = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+        // Pre-fetch unique .torrent files concurrently for episode indexing when needed
+        if (targetEp != null) {
+            val urlsToFetch = LinkedHashSet<String>()
+            for ((aTag, _, _) in magnetsToProcess) {
+                val aIdx = allATags.indexOf(aTag)
+                if (aIdx > 0) {
+                    for (i in (aIdx - 1) downTo 0) {
+                        val prevHref = allATags[i].attr("href").trim()
+                        if (prevHref.contains("attachment.php") || prevHref.endsWith(".torrent")) {
+                            urlsToFetch.add(fixUrl(prevHref))
+                            break
+                        }
+                    }
+                }
+            }
+            if (magnetsToProcess.isEmpty()) {
+                for (a in torrentLinks) {
+                    val h = a.attr("href").trim()
+                    if (h.isNotBlank()) urlsToFetch.add(fixUrl(h))
+                }
+            }
+            urlsToFetch.toList().amap { attUrl ->
+                val files = try {
+                    val headers = DEFAULT_HEADERS.toMutableMap().apply { this["Referer"] = topicUrl }
+                    val attRes = app.get(attUrl, headers = headers, timeout = 8)
+                    if (attRes.code in 200..299) {
+                        val bytes = attRes.body.bytes()
+                        if (bytes.isNotEmpty()) parseTorrentFiles(bytes) else emptyList()
+                    } else emptyList()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                torrentFilesCache[attUrl] = files
+            }
+        }
 
         // If magnets exist, ONLY collect magnets cleanly (avoids duplicate sources and unauthenticated .torrent attachment errors)
         if (magnetsToProcess.isNotEmpty()) {
@@ -917,7 +972,7 @@ class TamilMVProvider : MainAPI() {
                     !href.contains("cyberloom") &&
                     !seenUrls.contains(href)
         }
-        for (a in onlineLinks) {
+        onlineLinks.amap { a ->
             val href = fixUrl(a.attr("href").trim())
             if (seenUrls.add(href)) {
                 if (loadExtractor(href, topicUrl, subtitleCallback, callback)) {
@@ -941,17 +996,6 @@ class TamilMVProvider : MainAPI() {
                     !src.contains("giphy", ignoreCase = true) &&
                     !src.contains("vlcsnap", ignoreCase = true) &&
                     !src.endsWith(".gif", ignoreCase = true)
-        }
-    }
-
-    private suspend fun fetchTopicPoster(href: String): String? {
-        return try {
-            val res = app.get(href, headers = DEFAULT_HEADERS)
-            val doc = res.document
-            val commentWrap = doc.selectFirst("div[data-role=commentContent], div.cPost_contentWrap")
-            extractPosterFromPost(commentWrap)
-        } catch (_: Exception) {
-            null
         }
     }
 

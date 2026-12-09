@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import org.jsoup.Jsoup
 
 class TamilDhoolProvider : MainAPI() {
@@ -17,61 +18,63 @@ class TamilDhoolProvider : MainAPI() {
 
     // Configure all homescreen sections with horizontalImages = true for landscape card posters
     override val mainPage = mainPageOf(
-        MainPageData(name = "Latest Episodes", data = "posts?categories_exclude=28&per_page=40", horizontalImages = true),
-        MainPageData(name = "Sun TV Serials", data = "posts?search=Sun+TV+Serial&categories_exclude=28&per_page=40", horizontalImages = true),
-        MainPageData(name = "Sun TV Shows", data = "posts?search=Sun+TV+Show&categories_exclude=28&per_page=40", horizontalImages = true),
-        MainPageData(name = "Vijay TV Serials", data = "posts?search=Vijay+TV+Serial&categories_exclude=28&per_page=40", horizontalImages = true),
-        MainPageData(name = "Vijay TV Shows", data = "posts?search=Vijay+TV+Show&categories_exclude=28&per_page=40", horizontalImages = true),
-        MainPageData(name = "Zee Tamil Serials", data = "posts?search=Zee+Tamil+Serial&categories_exclude=28&per_page=40", horizontalImages = true),
-        MainPageData(name = "Zee Tamil Shows", data = "posts?search=Zee+Tamil+Show&categories_exclude=28&per_page=40", horizontalImages = true),
-        MainPageData(name = "Sony Vizha Serials", data = "posts?search=Sony+Vizha+Serial&categories_exclude=28&per_page=40", horizontalImages = true),
-        MainPageData(name = "Sony Vizha Shows", data = "posts?search=Sony+Vizha+Show&categories_exclude=28&per_page=40", horizontalImages = true),
-        // MainPageData(name = "Colors Tamil Serials", data = "posts?search=Colors+Tamil+Serial&categories_exclude=28&per_page=40", horizontalImages = true),
-        // MainPageData(name = "Colors Tamil Shows", data = "posts?search=Colors+Tamil+Show&categories_exclude=28&per_page=40", horizontalImages = true),
-        // MainPageData(name = "Kalaignar TV Serials", data = "posts?search=Kalaignar+TV+Serial&categories_exclude=28&per_page=40", horizontalImages = true),
-        // MainPageData(name = "Kalaignar TV Shows", data = "posts?search=Kalaignar+TV+Show&categories_exclude=28&per_page=40", horizontalImages = true),
-        // MainPageData(name = "Tamil Web Series", data = "posts?search=Web+Series&categories_exclude=28&per_page=40", horizontalImages = true),
-        MainPageData(name = "News & Promos", data = "posts?categories=28&per_page=40", horizontalImages = true)
+        MainPageData(name = "Latest Episodes", data = "posts?categories_exclude=28&per_page=24", horizontalImages = true),
+        MainPageData(name = "Sun TV Serials", data = "posts?search=Sun+TV+Serial&categories_exclude=28&per_page=24", horizontalImages = true),
+        MainPageData(name = "Sun TV Shows", data = "posts?search=Sun+TV+Show&categories_exclude=28&per_page=24", horizontalImages = true),
+        MainPageData(name = "Vijay TV Serials", data = "posts?search=Vijay+TV+Serial&categories_exclude=28&per_page=24", horizontalImages = true),
+        MainPageData(name = "Vijay TV Shows", data = "posts?search=Vijay+TV+Show&categories_exclude=28&per_page=24", horizontalImages = true),
+        MainPageData(name = "Zee Tamil Serials", data = "posts?search=Zee+Tamil+Serial&categories_exclude=28&per_page=24", horizontalImages = true),
+        MainPageData(name = "Zee Tamil Shows", data = "posts?search=Zee+Tamil+Show&categories_exclude=28&per_page=24", horizontalImages = true),
+        MainPageData(name = "Sony Vizha Serials", data = "posts?search=Sony+Vizha+Serial&categories_exclude=28&per_page=24", horizontalImages = true),
+        MainPageData(name = "Sony Vizha Shows", data = "posts?search=Sony+Vizha+Show&categories_exclude=28&per_page=24", horizontalImages = true),
+        MainPageData(name = "News & Promos", data = "posts?categories=28&per_page=24", horizontalImages = true)
     )
+
+    companion object {
+        private const val WP_SLIM_LIST = "_embed=wp:featuredmedia,wp:term&_fields=id,date,slug,link,title,categories,jetpack_featured_media_url,_links,_embedded"
+        private const val WP_SLIM_SLUG = "_embed=wp:featuredmedia,wp:term&_fields=id,date,slug,link,title,excerpt,categories,jetpack_featured_media_url,_links,_embedded"
+        private const val CACHE_TTL_MS = 5L * 60L * 1000L
+        private val responseCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    }
 
     private val defaultHeaders = mapOf(
         "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept" to "application/json, text/plain, */*"
     )
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val endpoint = "$mainUrl/wp-json/wp/v2/${request.data}&page=$page&_embed=1"
-
-        val response = try {
-            app.get(endpoint, headers = defaultHeaders)
+    private suspend fun cachedGetText(url: String, timeoutSec: Long = 10): String? {
+        val now = System.currentTimeMillis()
+        val cached = responseCache[url]
+        if (cached != null && now - cached.first < CACHE_TTL_MS) return cached.second
+        val res = try {
+            app.get(url, headers = defaultHeaders, timeout = timeoutSec)
         } catch (_: Exception) {
             null
-        }
+        } ?: return null
+        if (res.code !in 200..299) return null
+        val txt = res.text
+        if (txt.isNotBlank()) responseCache[url] = now to txt
+        return txt
+    }
 
-        // If request failed or invalid page error from WordPress
-        if (response == null || response.code !in 200..299) {
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val endpoint = "$mainUrl/wp-json/wp/v2/${request.data}&page=$page&$WP_SLIM_LIST"
+        val jsonText = cachedGetText(endpoint, timeoutSec = 10)
+
+        if (jsonText.isNullOrBlank()) {
             return newHomePageResponse(
                 listOf(HomePageList(request.name, emptyList(), isHorizontalImages = true)),
                 hasNext = false
             )
         }
 
-        // Extract pagination headers provided by WordPress REST API
-        val totalPages = response.headers["X-WP-TotalPages"]?.toIntOrNull()
-            ?: response.headers["x-wp-totalpages"]?.toIntOrNull()
-
         val posts = try {
-            parseJson<List<WpPost>>(response.text)
+            parseJson<List<WpPost>>(jsonText)
         } catch (_: Exception) {
             emptyList()
         }
 
-        // Calculate hasNext using official WordPress REST API total pages count
-        val hasNext = when {
-            totalPages != null -> page < totalPages
-            posts.size >= 40 -> true
-            else -> false
-        }
+        val hasNext = posts.size >= 24
 
         val isPromoSection = request.data.contains("categories=28")
         val filteredPosts = if (isPromoSection) {
@@ -93,7 +96,7 @@ class TamilDhoolProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val endpoint = "$mainUrl/wp-json/wp/v2/posts?search=$encoded&_embed=1&per_page=40"
+        val endpoint = "$mainUrl/wp-json/wp/v2/posts?search=$encoded&$WP_SLIM_LIST&per_page=24"
         val posts = fetchPosts(endpoint)
 
         return posts.mapNotNull { post ->
@@ -113,7 +116,7 @@ class TamilDhoolProvider : MainAPI() {
         if (post == null && url.startsWith(mainUrl)) {
             val slug = url.trimEnd('/').substringAfterLast('/')
             if (slug.isNotBlank()) {
-                val slugEndpoint = "$mainUrl/wp-json/wp/v2/posts?slug=$slug&_embed=1"
+                val slugEndpoint = "$mainUrl/wp-json/wp/v2/posts?slug=$slug&$WP_SLIM_SLUG"
                 val results = fetchPosts(slugEndpoint)
                 post = results.firstOrNull()
             }
@@ -163,10 +166,10 @@ class TamilDhoolProvider : MainAPI() {
             // TamilDhool organizes series under specific show subcategories (e.g., kitchen-galatta, singappenne)
             if (categoryId != null && categoryId != 28L) {
                 try {
-                    val catEndpoint = "$mainUrl/wp-json/wp/v2/posts?categories=$categoryId&categories_exclude=28&per_page=100&_embed=1&orderby=date&order=desc"
-                    val catResponse = app.get(catEndpoint, headers = defaultHeaders)
-                    if (catResponse.code in 200..299) {
-                        val catPosts = parseJson<List<WpPost>>(catResponse.text)
+                    val catEndpoint = "$mainUrl/wp-json/wp/v2/posts?categories=$categoryId&categories_exclude=28&per_page=50&$WP_SLIM_LIST&orderby=date&order=desc"
+                    val catText = cachedGetText(catEndpoint, timeoutSec = 10)
+                    if (!catText.isNullOrBlank()) {
+                        val catPosts = parseJson<List<WpPost>>(catText)
                         val matchingPosts = catPosts.filter { !it.isPromoCategory && !it.isPromoOnly }
                             .sortedByDescending { it.date ?: "" }
 
@@ -196,10 +199,10 @@ class TamilDhoolProvider : MainAPI() {
             if (episodes.isEmpty()) {
                 try {
                     val encodedShow = URLEncoder.encode(showName, "UTF-8")
-                    val searchEndpoint = "$mainUrl/wp-json/wp/v2/posts?search=$encodedShow&categories_exclude=28&per_page=100&_embed=1&orderby=date&order=desc"
-                    val searchResponse = app.get(searchEndpoint, headers = defaultHeaders)
-                    if (searchResponse.code in 200..299) {
-                        val foundPosts = parseJson<List<WpPost>>(searchResponse.text)
+                    val searchEndpoint = "$mainUrl/wp-json/wp/v2/posts?search=$encodedShow&categories_exclude=28&per_page=50&$WP_SLIM_LIST&orderby=date&order=desc"
+                    val searchText = cachedGetText(searchEndpoint, timeoutSec = 10)
+                    if (!searchText.isNullOrBlank()) {
+                        val foundPosts = parseJson<List<WpPost>>(searchText)
                         val matchingPosts = foundPosts.filter { p ->
                             !p.isPromoCategory && !p.isPromoOnly && (
                                 p.resolvedShowTitle.equals(showName, ignoreCase = true) ||
@@ -290,14 +293,14 @@ class TamilDhoolProvider : MainAPI() {
         } else {
             val slug = data.trimEnd('/').substringAfterLast('/')
             val wpContent = try {
-                val slugEndpoint = "$mainUrl/wp-json/wp/v2/posts?slug=$slug"
+                val slugEndpoint = "$mainUrl/wp-json/wp/v2/posts?slug=$slug&_fields=id,content"
                 val posts = fetchPosts(slugEndpoint)
                 posts.firstOrNull()?.content?.rendered
             } catch (_: Exception) {
                 null
             }
 
-            wpContent ?: app.get(data, headers = defaultHeaders).text
+            wpContent ?: app.get(data, headers = defaultHeaders, timeout = 10).text
         }
 
         if (htmlContent.isBlank()) return false
@@ -312,7 +315,7 @@ class TamilDhoolProvider : MainAPI() {
 
     private suspend fun fetchPosts(url: String): List<WpPost> {
         return try {
-            val res = app.get(url, headers = defaultHeaders).text
+            val res = cachedGetText(url, timeoutSec = 10) ?: return emptyList()
             parseJson<List<WpPost>>(res)
         } catch (_: Exception) {
             emptyList()
@@ -321,7 +324,7 @@ class TamilDhoolProvider : MainAPI() {
 
     private suspend fun fetchSinglePost(url: String): WpPost? {
         return try {
-            val res = app.get(url, headers = defaultHeaders).text
+            val res = cachedGetText(url, timeoutSec = 10) ?: return null
             parseJson<WpPost>(res)
         } catch (_: Exception) {
             null

@@ -2,6 +2,7 @@
 package com.zdkserials
 
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -33,7 +34,7 @@ object ZdkExtractor {
             // If it's a zdkserials watch page or show page, fetch its HTML to find embeds
             if (htmlOrUrl.contains("zdkserials.site", ignoreCase = true)) {
                 try {
-                    val pageHtml = app.get(htmlOrUrl, headers = mapOf("User-Agent" to USER_AGENT)).text
+                    val pageHtml = app.get(htmlOrUrl, headers = mapOf("User-Agent" to USER_AGENT), timeout = 8).text
                     extractCandidateUrlsFromHtml(pageHtml, htmlOrUrl, candidateUrls)
                 } catch (_: Exception) {}
             }
@@ -41,22 +42,16 @@ object ZdkExtractor {
             extractCandidateUrlsFromHtml(htmlOrUrl, baseUrl, candidateUrls)
         }
 
-        for (url in candidateUrls) {
+        val results = candidateUrls.toList().amap { url ->
             try {
                 // Priority A: UpBolt
                 if (url.contains("upbolt", ignoreCase = true)) {
-                    if (extractUpbolt(url, callback)) {
-                        foundAny = true
-                        continue
-                    }
+                    if (extractUpbolt(url, callback)) return@amap true
                 }
 
                 // Priority B: WexioStream
                 if (url.contains("wexiostream", ignoreCase = true)) {
-                    if (extractWexioStream(url, callback)) {
-                        foundAny = true
-                        continue
-                    }
+                    if (extractWexioStream(url, callback)) return@amap true
                 }
 
                 // Priority C: Direct HLS or MP4 streams
@@ -76,7 +71,6 @@ object ZdkExtractor {
                             )
                             if (links.isNotEmpty()) {
                                 links.forEach(callback)
-                                foundAny = true
                             }
                         } catch (_: Exception) {}
                     }
@@ -92,41 +86,36 @@ object ZdkExtractor {
                             this.headers = streamHeaders
                         }
                     )
-                    foundAny = true
-                    continue
+                    return@amap true
                 }
 
                 // Priority D: Standard CloudStream extractors
                 val loaded = loadExtractor(url, baseUrl, subtitleCallback, callback)
-                if (loaded) {
-                    foundAny = true
-                    continue
-                }
+                if (loaded) return@amap true
 
                 // Priority E: If it's a third-party embed page, fetch and look for nested player
                 if (url.startsWith("http://") || url.startsWith("https://")) {
                     try {
-                        val nestedHtml = app.get(url, headers = mapOf("User-Agent" to USER_AGENT, "Referer" to baseUrl)).text
+                        val nestedHtml = app.get(url, headers = mapOf("User-Agent" to USER_AGENT, "Referer" to baseUrl), timeout = 8).text
                         val nestedCandidates = LinkedHashSet<String>()
                         extractCandidateUrlsFromHtml(nestedHtml, url, nestedCandidates)
-                        for (nested in nestedCandidates) {
-                            if (nested == url) continue
-                            if (nested.contains("upbolt", ignoreCase = true) && extractUpbolt(nested, callback)) {
-                                foundAny = true
-                            } else if (nested.contains("wexiostream", ignoreCase = true) && extractWexioStream(nested, callback)) {
-                                foundAny = true
-                            } else if (loadExtractor(nested, url, subtitleCallback, callback)) {
-                                foundAny = true
+                        val nestedHit = nestedCandidates.toList().filter { it != url }.amap { nested ->
+                            when {
+                                nested.contains("upbolt", ignoreCase = true) -> extractUpbolt(nested, callback)
+                                nested.contains("wexiostream", ignoreCase = true) -> extractWexioStream(nested, callback)
+                                else -> loadExtractor(nested, url, subtitleCallback, callback)
                             }
-                        }
+                        }.any { it }
+                        if (nestedHit) return@amap true
                     } catch (_: Exception) {}
                 }
             } catch (_: Exception) {
                 // Keep trying other candidates
             }
+            false
         }
 
-        return foundAny
+        return foundAny || results.any { it }
     }
 
     private fun extractCandidateUrlsFromHtml(html: String, baseUrl: String, candidates: MutableSet<String>) {
