@@ -1,10 +1,10 @@
 [
     {
         "iconUrl": "https://raw.githubusercontent.com/dwaraa/MAXX-CS3/main/Einthusan/icon.png",
-        "fileHash": "sha256-fc9fd44c2a96ed34adcfad0f5f9da78e58de5d775c01e6a0abd8aca5a3a24b90",
+        "fileHash": "sha256-692dd0c37aa3803458809487cc1b0acfbf5d9579181f9c0a5a5676c734465d3c",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dwaraa/PR-MAXX-CS3",
-        "fileSize": 100053,
+        "fileSize": 101847,
         "status": 1,
         "language": "ta",
         "authors": [
@@ -14,7 +14,7 @@
         "tvTypes": [
             "Movie"
         ],
-        "version": 10,
+        "version": 11,
         "internalName": "Einthusan",
         "description": "Watch South Asian movies with 4K UHD and HD streaming, mapped with TMDB transparent logos, backdrops, trailers, and rich metadata",
         "url": "https://raw.githubusercontent.com/dwaraa/PR-MAXX-CS3/builds/Einthusan.cs3",
@@ -22,10 +22,10 @@
     },
     {
         "iconUrl": "https://www.google.com/s2/favicons?domain=4khdhub.one&sz=128",
-        "fileHash": "sha256-770e54e90f309e983bc4865294ee6431022a89c9d0ae3503b65e0478e4c8b074",
+        "fileHash": "sha256-2721022bed3efeb12176e7f2eccce9a83e3f100141ca084b9b0b9af528a3649c",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dwaraa/PR-MAXX-CS3",
-        "fileSize": 118837,
+        "fileSize": 120331,
         "status": 1,
         "language": "hi",
         "authors": [
@@ -35,7 +35,7 @@
             "Movie",
             "TvSeries"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "FourKHDHub",
         "description": "Stream 4K UHD, HDR, DV, 1080p HEVC & AV1 movies and TV shows from 4KHDHub",
         "url": "https://raw.githubusercontent.com/dwaraa/PR-MAXX-CS3/builds/FourKHDHub.cs3",
@@ -43,10 +43,10 @@
     },
     {
         "iconUrl": "https://www.google.com/s2/favicons?domain=new17.hdhub4u.cl&sz=128",
-        "fileHash": "sha256-36607d0acf3bc928ce82ff29ecfcbf8e111e6913902180a193271f64c9c115ac",
+        "fileHash": "sha256-569afb94460b57168a3765a5d7295f22eaba5296ccb60dde5f837b458c2a8883",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dwaraa/PR-MAXX-CS3",
-        "fileSize": 118382,
+        "fileSize": 119965,
         "status": 1,
         "language": "hi",
         "authors": [
@@ -56,7 +56,7 @@
             "Movie",
             "TvSeries"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "HDHub4u",
         "description": "Stream Bollywood, Hollywood, South Hindi Dubbed movies & web series in 4K/1080p/720p from HDHub4u",
         "url": "https://raw.githubusercontent.com/dwaraa/PR-MAXX-CS3/builds/HDHub4u.cs3",
@@ -64,10 +64,10 @@
     },
     {
         "iconUrl": "https://www.google.com/s2/favicons?domain=www.5movierulz.hospital&sz=128",
-        "fileHash": "sha256-40dcd0e86337d3bd1fbeba4ef6df53149e1d1c92c48b4d638e6775ad94a1a781",
+        "fileHash": "sha256-20a528c20cf763cd9dfc6a2b792ff0833caa96d6149fc394da9c482da816ade0",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dwaraa/PR-MAXX-CS3",
-        "fileSize": 164262,
+        "fileSize": 165566,
         "status": 1,
         "language": "hi",
         "authors": [
@@ -78,7 +78,7 @@
             "TvSeries",
             "Torrent"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "MovieRulz",
         "description": "Watch & stream Telugu, Tamil, Hindi, Malayalam & Hollywood movies/series from MovieRulz with direct players & Seedr/TorBox Debrid",
         "url": "https://raw.githubusercontent.com/dwaraa/PR-MAXX-CS3/builds/MovieRulz.cs3",
@@ -86,10 +86,10 @@
     },
     {
         "iconUrl": "https://www.themoviedb.org/assets/2/v4/logos/v2/blue_square_2-d537fb228cf3ded904ef09b136fe3fec72548ebc1fea3fbbd1ad9e36364db38b.png",
-        "fileHash": "sha256-26ee477692fee23a82c9f16a99761f82921673184b6c50e731bbe31b099f1b24",
+        "fileHash": "sha256-8b96db223597c8ae23a23aaf073d195d5924811cc7e038c316f349192726de1e",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dwaraa/PR-MAXX-CS3",
-        "fileSize": 172950,
+        "fileSize": 174532,
         "status": 1,
         "language": "en",
         "authors": [
@@ -101,7 +101,7 @@
             "TvSeries",
             "Anime"
         ],
-        "version": 8,
+        "version": 9,
         "internalName": "SpecialityStream",
         "description": "Speciality stream powered by TMDB metadata with VidLink.pro, VidStuck.cc (multi-server & multi-audio), VidPrime, VidSrc.buzz, and Videm.buzz",
         "url": "https://raw.githubusercontent.com/dwaraa/PR-MAXX-CS3/builds/SpecialityStream.cs3",
@@ -131,10 +131,10 @@
     },
     {
         "iconUrl": "https://raw.githubusercontent.com/dwaraa/MAXX-CS3/main/TamilMV/icon.png",
-        "fileHash": "sha256-02afddacea435d82e98717d9c2290340226dbecb0d3f7f16abdeb22cecc7c4dc",
+        "fileHash": "sha256-cb7b3a8bddd516ece27e974f101ee7425bc69f6f68c5d017eb43fdf3861e80da",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dwaraa/PR-MAXX-CS3",
-        "fileSize": 172046,
+        "fileSize": 173327,
         "status": 1,
         "language": "ta",
         "authors": [
@@ -146,7 +146,7 @@
             "TvSeries",
             "Torrent"
         ],
-        "version": 8,
+        "version": 9,
         "internalName": "TamilMV",
         "description": "Watch & stream Tamil, Telugu, Hindi, Malayalam, Kannada & English movies and web series from 1TamilMV with Seedr/TorBox Debrid & Torrent streaming",
         "url": "https://raw.githubusercontent.com/dwaraa/PR-MAXX-CS3/builds/TamilMV.cs3",
@@ -154,10 +154,10 @@
     },
     {
         "iconUrl": "https://raw.githubusercontent.com/dwaraa/MAXX-CS3/main/TamilUltra/icon.png",
-        "fileHash": "sha256-61508002c861302d9c5bb2e252f95ddcbbb1cb98e5219303253eda3cfa6af348",
+        "fileHash": "sha256-50bcceacc227b7fe452a43c8bea16dcdff6732483a19ef3ebe3ba95e6ddd5733",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/dwaraa/PR-MAXX-CS3",
-        "fileSize": 100706,
+        "fileSize": 102538,
         "status": 1,
         "language": "ta",
         "authors": [
@@ -168,7 +168,7 @@
             "LiveTv",
             "Movie"
         ],
-        "version": 4,
+        "version": 5,
         "internalName": "TamilUltra",
         "description": "Watch Tamil Live TV and Sports Channels (Star Sports, News, Entertainment, Music, Kids) streaming online free",
         "url": "https://raw.githubusercontent.com/dwaraa/PR-MAXX-CS3/builds/TamilUltra.cs3",
